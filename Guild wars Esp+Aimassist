@@ -1,0 +1,958 @@
+-- ESP: 60 Hz
+-- Aim assist en FOV-circle: maximaal 60 Hz
+-- Geen terugkerende Workspace:GetDescendants()-scans.
+-- Spelers en entities worden via caches bijgewerkt.
+
+local Rayfield = loadstring(game:HttpGet("https://sirius.menu/rayfield"))()
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local Workspace = game:GetService("Workspace")
+
+local LocalPlayer = Players.LocalPlayer
+
+assert(type(Drawing) ~= "nil", "Deze executor ondersteunt de Drawing API niet.")
+
+local PLAYER_CHARACTER_ATTRIBUTE = "GWESP_PlayerCharacter"
+local UPDATE_INTERVAL = 1 / 60
+local AIM_MAX_DISTANCE = 1200
+local MAX_AIM_CANDIDATES = 5
+
+local Settings = {
+	PlayerESP = false,
+	EntityESP = false,
+	AimAssist = false,
+	AimStrength = 0.07,
+	AimFOV = 140,
+	ESPMaxDistance = 500,
+	FOVCircle = true,
+	RequireRightMouse = true,
+	WallCheck = true,
+}
+
+local Colors = {
+	Player = Color3.fromRGB(85, 255, 125),
+	Entity = Color3.fromRGB(255, 170, 65),
+}
+
+local running = true
+local connections = {}
+local loopThreads = {}
+local watchedPlayers = {}
+local markedCharacters = {}
+local unloadScript = nil
+
+local residualX = 0
+local residualY = 0
+
+local visibilityCache = setmetatable({}, { __mode = "k" })
+
+local sharedRaycastParams = RaycastParams.new()
+sharedRaycastParams.FilterType = Enum.RaycastFilterType.Exclude
+sharedRaycastParams.IgnoreWater = true
+sharedRaycastParams.RespectCanCollide = true
+
+local raycastExclusions = {}
+local candidatePool = {}
+local candidateOrder = {}
+local poolCount = 0
+
+local function trackConnection(connection)
+	table.insert(connections, connection)
+	return connection
+end
+
+local function resetAimRemainder()
+	residualX = 0
+	residualY = 0
+end
+
+local function squaredDistance(a, b)
+	local x = a.X - b.X
+	local y = a.Y - b.Y
+	local z = a.Z - b.Z
+	return x * x + y * y + z * z
+end
+
+local Window = Rayfield:CreateWindow({
+	Name = "⚔️ Guild wars esp + Aim assist 🎯",
+	LoadingTitle = "⚔️ Guild wars esp + Aim assist 🎯",
+	LoadingSubtitle = "💾 Instellingen worden automatisch opgeslagen...",
+	Theme = "Default",
+	ConfigurationSaving = {
+		Enabled = true,
+		FolderName = "GuildWarsESP_AimAssist",
+		FileName = "MainSettings",
+	},
+	Discord = {
+		Enabled = false,
+	},
+	KeySystem = false,
+})
+
+local MainTab = Window:CreateTab("🏠 Main", 4483362458)
+
+MainTab:CreateSection("🟢 Speler-ESP")
+
+MainTab:CreateToggle({
+	Name = "👤 Naam-ESP op spelers",
+	CurrentValue = false,
+	Flag = "PlayerNameESP",
+	Callback = function(Value)
+		Settings.PlayerESP = Value
+	end,
+})
+
+MainTab:CreateSection("🟠 Entity-ESP")
+
+MainTab:CreateToggle({
+	Name = "🤖 Naam-ESP op bots/entities",
+	CurrentValue = false,
+	Flag = "EntityNameESP",
+	Callback = function(Value)
+		Settings.EntityESP = Value
+	end,
+})
+
+MainTab:CreateSlider({
+	Name = "📡 ESP maximum afstand",
+	Range = {100, 1500},
+	Increment = 50,
+	Suffix = " studs",
+	CurrentValue = 500,
+	Flag = "ESPMaxDistance",
+	Callback = function(Value)
+		Settings.ESPMaxDistance = Value
+	end,
+})
+
+MainTab:CreateSection("🎯 Aim assist")
+
+MainTab:CreateToggle({
+	Name = "🎯 Aim assist inschakelen",
+	CurrentValue = false,
+	Flag = "AimAssistEnabled",
+	Callback = function(Value)
+		Settings.AimAssist = Value
+
+		if not Value then
+			resetAimRemainder()
+		end
+	end,
+})
+
+MainTab:CreateToggle({
+	Name = "🖱️ Alleen met rechtermuisknop (RMB)",
+	CurrentValue = true,
+	Flag = "AimAssistRequireRMB",
+	Callback = function(Value)
+		Settings.RequireRightMouse = Value
+		resetAimRemainder()
+	end,
+})
+
+MainTab:CreateToggle({
+	Name = "🧱 Wall check",
+	CurrentValue = true,
+	Flag = "AimAssistWallCheck",
+	Callback = function(Value)
+		Settings.WallCheck = Value
+	end,
+})
+
+MainTab:CreateToggle({
+	Name = "⭕ FOV-circle zichtbaar",
+	CurrentValue = true,
+	Flag = "FOVCircleVisible",
+	Callback = function(Value)
+		Settings.FOVCircle = Value
+	end,
+})
+
+MainTab:CreateSlider({
+	Name = "💪 Aim assist sterkte",
+	Range = {0.02, 0.25},
+	Increment = 0.01,
+	Suffix = "",
+	CurrentValue = 0.07,
+	Flag = "AimAssistStrengthSoft",
+	Callback = function(Value)
+		Settings.AimStrength = Value
+	end,
+})
+
+MainTab:CreateSlider({
+	Name = "📏 Aim assist FOV",
+	Range = {40, 400},
+	Increment = 10,
+	Suffix = " px",
+	CurrentValue = 140,
+	Flag = "AimAssistFOV",
+	Callback = function(Value)
+		Settings.AimFOV = Value
+	end,
+})
+
+MainTab:CreateParagraph({
+	Title = "✨ Werking",
+	Content = "⚡ ESP draait op 60 Hz met caches en afstandsfilters. 📡 Een lagere ESP-afstand beperkt het aantal zichtbare labels. 🧱 De wall check gebruikt gedeelde raycastdata en korte caching.",
+})
+
+local CloseTab = Window:CreateTab("🛑 Afsluiten", 4483362458)
+
+CloseTab:CreateSection("⚙️ Script")
+
+CloseTab:CreateParagraph({
+	Title = "🚪 Volledig afsluiten",
+	Content = "💥 Stopt alle loops, verbindingen en ESP en verwijdert de complete interface.",
+})
+
+CloseTab:CreateButton({
+	Name = "❌ Script volledig afsluiten",
+	Callback = function()
+		if unloadScript then
+			task.defer(unloadScript)
+		end
+	end,
+})
+
+Rayfield:LoadConfiguration()
+
+local FOVCircle = Drawing.new("Circle")
+FOVCircle.Color = Color3.fromRGB(255, 255, 255)
+FOVCircle.Thickness = 1.5
+FOVCircle.Transparency = 0.25
+FOVCircle.NumSides = 64
+FOVCircle.Filled = false
+FOVCircle.Visible = true
+FOVCircle.Radius = Settings.AimFOV
+
+local PlayerCache = {}
+local EntityCache = {}
+
+local function createLabel(color)
+	local label = Drawing.new("Text")
+	label.Size = 14
+	label.Color = color
+	label.Center = true
+	label.Outline = true
+	label.OutlineColor = Color3.fromRGB(0, 0, 0)
+	label.Visible = false
+	return label
+end
+
+local function removeDrawing(label)
+	if label then
+		pcall(function()
+			label:Remove()
+		end)
+	end
+end
+
+local function hideLabel(label)
+	if label.Visible then
+		label.Visible = false
+	end
+end
+
+local function showLabel(label, position)
+	if label.Position ~= position then
+		label.Position = position
+	end
+
+	if not label.Visible then
+		label.Visible = true
+	end
+end
+
+local function refreshPlayerEntry(player)
+	local entry = PlayerCache[player]
+	if not entry then
+		return
+	end
+
+	local character = player.Character
+	entry.Character = character
+	entry.Humanoid = character and character:FindFirstChildOfClass("Humanoid") or nil
+	entry.Head = character and character:FindFirstChild("Head") or nil
+end
+
+local function refreshPlayerCache()
+	for player, entry in pairs(PlayerCache) do
+		if player.Parent ~= Players then
+			removeDrawing(entry.Label)
+			PlayerCache[player] = nil
+		else
+			local character = entry.Character
+			local humanoid = entry.Humanoid
+			local head = entry.Head
+
+			if entry.Character ~= player.Character
+				or not humanoid or humanoid.Parent ~= character
+				or not head or head.Parent ~= character then
+				refreshPlayerEntry(player)
+			end
+		end
+	end
+end
+
+local function ensurePlayerDrawing(player)
+	if player == LocalPlayer or PlayerCache[player] then
+		return
+	end
+
+	local label = createLabel(Colors.Player)
+	label.Text = "👤 " .. player.Name
+
+	PlayerCache[player] = {
+		Label = label,
+		Character = nil,
+		Humanoid = nil,
+		Head = nil,
+	}
+
+	refreshPlayerEntry(player)
+end
+
+local function removePlayerDrawing(player)
+	local entry = PlayerCache[player]
+	if entry then
+		removeDrawing(entry.Label)
+		PlayerCache[player] = nil
+	end
+end
+
+local function getValidEntityHumanoid(model)
+	if not model or not model:IsA("Model") then
+		return nil
+	end
+
+	if model:GetAttribute(PLAYER_CHARACTER_ATTRIBUTE) == true then
+		return nil
+	end
+
+	if Players:GetPlayerFromCharacter(model) then
+		return nil
+	end
+
+	if model == LocalPlayer.Character then
+		return nil
+	end
+
+	return model:FindFirstChildOfClass("Humanoid")
+end
+
+local function ensureEntityDrawing(model, humanoid)
+	if EntityCache[model] then
+		return
+	end
+
+	humanoid = humanoid or getValidEntityHumanoid(model)
+	if not humanoid or getValidEntityHumanoid(model) ~= humanoid then
+		return
+	end
+
+	local label = createLabel(Colors.Entity)
+	local text = "🤖 " .. model.Name
+	label.Text = text
+
+	EntityCache[model] = {
+		Label = label,
+		Humanoid = humanoid,
+		Head = model:FindFirstChild("Head"),
+		Root = model:FindFirstChild("HumanoidRootPart"),
+		Text = text,
+	}
+end
+
+local function removeEntityDrawing(model)
+	local entry = EntityCache[model]
+	if entry then
+		removeDrawing(entry.Label)
+		EntityCache[model] = nil
+	end
+end
+
+local function refreshEntityCache()
+	for model, entry in pairs(EntityCache) do
+		local humanoid = model.Parent and model:FindFirstChildOfClass("Humanoid") or nil
+
+		if not humanoid or not getValidEntityHumanoid(model) then
+			removeEntityDrawing(model)
+		else
+			entry.Humanoid = humanoid
+
+			local root = entry.Root
+			if not root or root.Parent ~= model or not root:IsA("BasePart") then
+				entry.Root = model:FindFirstChild("HumanoidRootPart")
+			end
+
+			local head = entry.Head
+			if not head or head.Parent ~= model or not head:IsA("BasePart") then
+				entry.Head = model:FindFirstChild("Head")
+			end
+
+			local text = "🤖 " .. model.Name
+			if entry.Text ~= text then
+				entry.Text = text
+				entry.Label.Text = text
+			end
+		end
+	end
+end
+
+local function clearAllLabels()
+	for _, entry in pairs(PlayerCache) do
+		removeDrawing(entry.Label)
+	end
+
+	for _, entry in pairs(EntityCache) do
+		removeDrawing(entry.Label)
+	end
+
+	table.clear(PlayerCache)
+	table.clear(EntityCache)
+end
+
+local function watchPlayerCharacter(player)
+	if watchedPlayers[player] then
+		return
+	end
+
+	watchedPlayers[player] = true
+
+	local function markCharacter(character)
+		if character and character:IsA("Model") then
+			local ok = pcall(function()
+				character:SetAttribute(PLAYER_CHARACTER_ATTRIBUTE, true)
+			end)
+
+			if ok then
+				markedCharacters[character] = true
+			end
+		end
+
+		refreshPlayerEntry(player)
+	end
+
+	if player.Character then
+		markCharacter(player.Character)
+	end
+
+	trackConnection(player.CharacterAdded:Connect(markCharacter))
+end
+
+-- Eenmalige initiële entity-scan, verdeeld over meerdere frames.
+local initialScanThread = task.spawn(function()
+	local stack = { Workspace }
+	local processed = 0
+
+	while running and #stack > 0 do
+		local current = table.remove(stack)
+
+		for _, child in ipairs(current:GetChildren()) do
+			if not running then
+				return
+			end
+
+			if child:IsA("Humanoid") and child.Parent then
+				local model = child.Parent
+				if getValidEntityHumanoid(model) then
+					ensureEntityDrawing(model, child)
+				end
+			end
+
+			table.insert(stack, child)
+
+			processed = processed + 1
+			if processed >= 150 then
+				processed = 0
+				task.wait()
+			end
+		end
+	end
+end)
+
+table.insert(loopThreads, initialScanThread)
+
+trackConnection(Workspace.DescendantAdded:Connect(function(object)
+	if not running or not object:IsA("Humanoid") then
+		return
+	end
+
+	local model = object.Parent
+	if model then
+		ensureEntityDrawing(model, object)
+	end
+end))
+
+trackConnection(Workspace.DescendantRemoving:Connect(function(object)
+	if not running then
+		return
+	end
+
+	if EntityCache[object] then
+		removeEntityDrawing(object)
+		return
+	end
+
+	if object:IsA("Humanoid") then
+		local model = object.Parent
+		local entry = model and EntityCache[model] or nil
+
+		if entry and entry.Humanoid == object then
+			removeEntityDrawing(model)
+		end
+	end
+end))
+
+local function isTargetVisible(targetCharacter, targetPosition)
+	local camera = Workspace.CurrentCamera
+	if not camera then
+		return false
+	end
+
+	local origin = camera.CFrame.Position
+	local direction = targetPosition - origin
+
+	if direction.Magnitude <= 0 then
+		return false
+	end
+
+	table.clear(raycastExclusions)
+	raycastExclusions[1] = camera
+
+	if LocalPlayer.Character then
+		raycastExclusions[2] = LocalPlayer.Character
+	end
+
+	for _ = 1, 8 do
+		sharedRaycastParams.FilterDescendantsInstances = raycastExclusions
+		local result = Workspace:Raycast(origin, direction, sharedRaycastParams)
+
+		if not result then
+			return true
+		end
+
+		local instance = result.Instance
+
+		if instance:IsDescendantOf(targetCharacter) then
+			return true
+		end
+
+		if instance:IsA("BasePart") and instance.Transparency >= 0.9 then
+			raycastExclusions[#raycastExclusions + 1] = instance
+		else
+			return false
+		end
+	end
+
+	return false
+end
+
+local function isTargetVisibleCached(character, headPosition, now)
+	if not Settings.WallCheck then
+		return true
+	end
+
+	local entry = visibilityCache[character]
+
+	if entry and now - entry.Time < 0.1 then
+		return entry.Visible
+	end
+
+	local visible = isTargetVisible(character, headPosition)
+	visibilityCache[character] = {
+		Time = now,
+		Visible = visible,
+	}
+
+	return visible
+end
+
+local function getDistanceFactor(studsDistance)
+	local nearDistance = 25
+	local farDistance = 220
+
+	if studsDistance <= nearDistance then
+		return 1
+	end
+
+	if studsDistance >= farDistance then
+		return 0.25
+	end
+
+	local alpha = (studsDistance - nearDistance) / (farDistance - nearDistance)
+	return 1 - (alpha * 0.75)
+end
+
+local function getCrosshairPosition(camera)
+	if UserInputService.MouseBehavior == Enum.MouseBehavior.LockCenter then
+		return camera.ViewportSize * 0.5
+	end
+
+	local mouseLocation = UserInputService:GetMouseLocation()
+	return Vector2.new(mouseLocation.X, mouseLocation.Y)
+end
+
+local function updateFOVCircle(crosshair)
+	FOVCircle.Visible = Settings.FOVCircle
+	FOVCircle.Position = crosshair
+	FOVCircle.Radius = Settings.AimFOV
+end
+
+local function updatePlayerESP(camera, cameraPosition, maxDistanceSquared)
+	local playerESP = Settings.PlayerESP
+
+	for _, entry in pairs(PlayerCache) do
+		local label = entry.Label
+		local character = entry.Character
+		local humanoid = entry.Humanoid
+		local head = entry.Head
+
+		if playerESP and character and head and humanoid
+			and character.Parent
+			and humanoid.Parent == character
+			and humanoid.Health > 0
+			and head.Parent == character then
+
+			local headPosition = head.Position
+
+			if squaredDistance(headPosition, cameraPosition) <= maxDistanceSquared then
+				local point, onScreen = camera:WorldToViewportPoint(headPosition + Vector3.new(0, 1.35, 0))
+
+				if onScreen and point.Z > 0 then
+					showLabel(label, Vector2.new(point.X, point.Y))
+					continue
+				end
+			end
+		end
+
+		hideLabel(label)
+	end
+end
+
+local function updateEntityESP(camera, cameraPosition, maxDistanceSquared)
+	local entityESP = Settings.EntityESP
+
+	for model, entry in pairs(EntityCache) do
+		local label = entry.Label
+		local humanoid = entry.Humanoid
+		local root = entry.Root
+		local head = entry.Head
+
+		if entityESP and humanoid and root and humanoid.Parent == model
+			and humanoid.Health > 0
+			and root.Parent == model
+			and root:IsA("BasePart")
+			and squaredDistance(root.Position, cameraPosition) <= maxDistanceSquared then
+
+			local part = head
+			if not part or part.Parent ~= model or not part:IsA("BasePart") then
+				part = root
+			end
+
+			local offset = part == head and 1.35 or 3
+			local point, onScreen = camera:WorldToViewportPoint(part.Position + Vector3.new(0, offset, 0))
+
+			if onScreen and point.Z > 0 then
+				showLabel(label, Vector2.new(point.X, point.Y))
+				continue
+			end
+		end
+
+		hideLabel(label)
+	end
+end
+
+local function addAimCandidate(character, head, point, screenDistance)
+	poolCount = poolCount + 1
+
+	local entry = candidatePool[poolCount]
+	if not entry then
+		entry = {}
+		candidatePool[poolCount] = entry
+	end
+
+	entry.Character = character
+	entry.Head = head
+	entry.Point = point
+	entry.Distance = screenDistance
+
+	candidateOrder[#candidateOrder + 1] = entry
+end
+
+local function findAimTarget(camera, crosshair)
+	poolCount = 0
+	table.clear(candidateOrder)
+
+	local cameraPosition = camera.CFrame.Position
+	local aimMaxDistanceSquared = AIM_MAX_DISTANCE * AIM_MAX_DISTANCE
+
+	for _, player in ipairs(Players:GetPlayers()) do
+		if player ~= LocalPlayer then
+			local character = player.Character
+			local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+			local head = character and character:FindFirstChild("Head")
+
+			if humanoid and humanoid.Health > 0 and head then
+				local headPosition = head.Position
+
+				if squaredDistance(headPosition, cameraPosition) <= aimMaxDistanceSquared then
+					local point, onScreen = camera:WorldToViewportPoint(headPosition)
+
+					if onScreen and point.Z > 0 then
+						local screenPoint = Vector2.new(point.X, point.Y)
+						local screenDistance = (screenPoint - crosshair).Magnitude
+
+						if screenDistance <= Settings.AimFOV then
+							addAimCandidate(character, head, screenPoint, screenDistance)
+						end
+					end
+				end
+			end
+		end
+	end
+
+	if #candidateOrder == 0 then
+		return nil, nil, nil
+	end
+
+	table.sort(candidateOrder, function(a, b)
+		return a.Distance < b.Distance
+	end)
+
+	local now = os.clock()
+	local candidatesToCheck = math.min(#candidateOrder, MAX_AIM_CANDIDATES)
+
+	for index = 1, candidatesToCheck do
+		local candidate = candidateOrder[index]
+		local head = candidate.Head
+
+		if head and head.Parent == candidate.Character then
+			if isTargetVisibleCached(candidate.Character, head.Position, now) then
+				local worldPosition = head.Position
+				local worldDistance = (worldPosition - cameraPosition).Magnitude
+				return candidate.Point, worldPosition, worldDistance
+			end
+		end
+	end
+
+	return nil, nil, nil
+end
+
+local function roundMovement(value)
+	if value >= 0 then
+		return math.floor(value + 0.5)
+	end
+
+	return math.ceil(value - 0.5)
+end
+
+local function moveMouseWithRemainder(x, y)
+	x = x + residualX
+	y = y + residualY
+
+	local wholeX = roundMovement(x)
+	local wholeY = roundMovement(y)
+
+	residualX = x - wholeX
+	residualY = y - wholeY
+
+	if wholeX == 0 and wholeY == 0 then
+		return true
+	end
+
+	local ok = pcall(mousemoverel, wholeX, wholeY)
+	if not ok then
+		resetAimRemainder()
+		return false
+	end
+
+	return true
+end
+
+local function rotateCameraFallback(camera, worldPosition, factor)
+	local origin = camera.CFrame.Position
+	local target = CFrame.lookAt(origin, worldPosition, camera.CFrame.UpVector)
+	local alpha = math.clamp(Settings.AimStrength * factor * 3, 0.005, 0.12)
+	camera.CFrame = camera.CFrame:Lerp(target, alpha)
+end
+
+local function updateAimAssist(camera, crosshair, elapsed)
+	if not Settings.AimAssist then
+		resetAimRemainder()
+		return
+	end
+
+	if Settings.RequireRightMouse
+		and not UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton2) then
+		resetAimRemainder()
+		return
+	end
+
+	local point, worldPosition, worldDistance = findAimTarget(camera, crosshair)
+	if not point or not worldPosition or not worldDistance then
+		resetAimRemainder()
+		return
+	end
+
+	local delta = point - crosshair
+	if delta.Magnitude <= 16 then
+		resetAimRemainder()
+		return
+	end
+
+	local factor = getDistanceFactor(worldDistance)
+	local frameScale = math.clamp(elapsed * 60, 0.5, 2)
+	local step = delta * (Settings.AimStrength * factor * frameScale)
+	local maximumStep = math.max(1, 4 * factor) * frameScale
+
+	if step.Magnitude > maximumStep then
+		step = step.Unit * maximumStep
+	end
+
+	if type(mousemoverel) == "function" then
+		local ok = moveMouseWithRemainder(step.X, step.Y)
+		if ok then
+			return
+		end
+	end
+
+	rotateCameraFallback(camera, worldPosition, factor)
+end
+
+local function destroyRayfieldInterface()
+	local attempts = {
+		function()
+			Rayfield:Destroy()
+		end,
+		function()
+			Window:Destroy()
+		end,
+	}
+
+	for _, attempt in ipairs(attempts) do
+		if pcall(attempt) then
+			return
+		end
+	end
+end
+
+unloadScript = function()
+	if not running then
+		return
+	end
+
+	running = false
+
+	for _, connection in ipairs(connections) do
+		pcall(function()
+			connection:Disconnect()
+		end)
+	end
+	table.clear(connections)
+
+	for _, thread in ipairs(loopThreads) do
+		pcall(task.cancel, thread)
+	end
+	table.clear(loopThreads)
+
+	clearAllLabels()
+
+	pcall(function()
+		FOVCircle:Remove()
+	end)
+
+	for character in pairs(markedCharacters) do
+		pcall(function()
+			if character then
+				character:SetAttribute(PLAYER_CHARACTER_ATTRIBUTE, nil)
+			end
+		end)
+	end
+
+	table.clear(markedCharacters)
+	table.clear(watchedPlayers)
+	table.clear(candidatePool)
+	table.clear(candidateOrder)
+	resetAimRemainder()
+
+	destroyRayfieldInterface()
+end
+
+for _, player in ipairs(Players:GetPlayers()) do
+	ensurePlayerDrawing(player)
+	watchPlayerCharacter(player)
+end
+
+trackConnection(Players.PlayerAdded:Connect(function(player)
+	ensurePlayerDrawing(player)
+	watchPlayerCharacter(player)
+end))
+
+trackConnection(Players.PlayerRemoving:Connect(function(player)
+	watchedPlayers[player] = nil
+	removePlayerDrawing(player)
+end))
+
+local function startLoop(callback, interval)
+	local thread = task.spawn(function()
+		while running do
+			callback()
+			task.wait(interval)
+		end
+	end)
+
+	table.insert(loopThreads, thread)
+end
+
+startLoop(function()
+	for _, player in ipairs(Players:GetPlayers()) do
+		ensurePlayerDrawing(player)
+	end
+
+	for player in pairs(PlayerCache) do
+		if player.Parent ~= Players then
+			removePlayerDrawing(player)
+		end
+	end
+end, 5)
+
+startLoop(refreshPlayerCache, 1)
+startLoop(refreshEntityCache, 2)
+
+local updateElapsed = 0
+
+trackConnection(RunService.RenderStepped:Connect(function(dt)
+	if not running then
+		return
+	end
+
+	dt = math.min(dt, 0.1)
+	updateElapsed = updateElapsed + dt
+
+	if updateElapsed < UPDATE_INTERVAL then
+		return
+	end
+
+	local elapsed = updateElapsed
+	updateElapsed = updateElapsed % UPDATE_INTERVAL
+
+	local camera = Workspace.CurrentCamera
+	if not camera then
+		return
+	end
+
+	local cameraPosition = camera.CFrame.Position
+	local maxDistanceSquared = Settings.ESPMaxDistance * Settings.ESPMaxDistance
+
+	-- ESP en FOV op 60 Hz, met gedeelde camera- en afstandberekeningen.
+	updatePlayerESP(camera, cameraPosition, maxDistanceSquared)
+	updateEntityESP(camera, cameraPosition, maxDistanceSquared)
+
+	local crosshair = getCrosshairPosition(camera)
+	updateFOVCircle(crosshair)
+	updateAimAssist(camera, crosshair, elapsed)
+end))
