@@ -20,6 +20,7 @@ assert(type(Drawing) ~= "nil", "Deze executor ondersteunt de Drawing API niet.")
 
 local UPDATE_INTERVAL = 1 / 60
 local AIM_MAX_DISTANCE = 1200
+local AIM_MAX_DISTANCE_SQ = AIM_MAX_DISTANCE * AIM_MAX_DISTANCE
 local MAX_AIM_CANDIDATES = 5
 
 local TEAM_SIGNAL_NAMES = {
@@ -51,6 +52,8 @@ local Colors = {
 	Teammate = Color3.fromRGB(85, 170, 255),
 	Entity = Color3.fromRGB(255, 170, 65),
 }
+
+local maxEspDistanceSq = Settings.ESPMaxDistance * Settings.ESPMaxDistance
 
 local running = true
 local connections = {}
@@ -235,7 +238,6 @@ local function computeIsTeammate(player)
 	if not okMyTeam then myTeam = nil end
 	if not okTheirTeam then theirTeam = nil end
 
-	-- Roblox Teams (betrouwbaarst als beide Team-objecten bestaan).
 	if myTeam ~= nil and theirTeam ~= nil then
 		local okSame, same = pcall(function()
 			return myTeam == theirTeam
@@ -243,17 +245,14 @@ local function computeIsTeammate(player)
 		return okSame and same == true
 	end
 
-	-- Squad/party/guild custom signalen (voor games zoals Guild Wars).
 	if sameTeamSignal(LocalPlayer, player) then
 		return true
 	end
 
-	-- Als maar één kant een Roblox Team-object heeft en geen squad-match: geen teammate.
 	if (myTeam ~= nil) ~= (theirTeam ~= nil) then
 		return false
 	end
 
-	-- Geen Team-objecten en geen squad-signal: fallback op TeamColor.
 	local okMyColor, myColor = pcall(function() return LocalPlayer.TeamColor end)
 	local okTheirColor, theirColor = pcall(function() return player.TeamColor end)
 	if not okMyColor or not okTheirColor then
@@ -265,7 +264,6 @@ local function computeIsTeammate(player)
 		return false
 	end
 
-	-- FFA-guard: beide Neutral + geen Teams in de service => niet automatisch teammate.
 	local myNeutral = (LocalPlayer.Neutral == true)
 	local theirNeutral = (player.Neutral == true)
 	if myNeutral and theirNeutral then
@@ -309,13 +307,26 @@ local function isTeammate(player)
 end
 
 local function getColorForEntry(entry)
-	if entry.Player then
-		if isTeammate(entry.Player) then
+	local player = entry.Player
+	if player then
+		if isTeammate(player) then
 			return Colors.Teammate
 		end
 		return Colors.Enemy
 	end
 	return Colors.Entity
+end
+
+local function refreshEntryColors()
+	for _, entry in pairs(ModelCache) do
+		if entry.Label then
+			local color = getColorForEntry(entry)
+			if entry.Color ~= color then
+				entry.Color = color
+				entry.Label.Color = color
+			end
+		end
+	end
 end
 
 local function rebuildPlayerIndexes()
@@ -337,27 +348,13 @@ local function rebuildPlayerIndexes()
 	end
 end
 
-local function refreshEntryColors()
-	for _, entry in pairs(ModelCache) do
-		if entry.Player and entry.Label then
-			local color = getColorForEntry(entry)
-			if entry.Color ~= color then
-				entry.Color = color
-				entry.Label.Color = color
-			end
-		end
-	end
-end
-
 local function refreshTeamState()
-	-- Volledige refresh (5s poll / local player team change): goedkoop genoeg buiten render-loop.
 	rebuildPlayerIndexes()
 	refreshAllTeammateCache()
 	refreshEntryColors()
 end
 
 local function refreshPlayerTeamState(player)
-	-- Alleen één speler opnieuw berekenen (sneller bij individuele team-wissel).
 	updateTeammateCache(player)
 	for _, entry in pairs(ModelCache) do
 		if entry.Player == player and entry.Label then
@@ -368,6 +365,45 @@ local function refreshPlayerTeamState(player)
 			end
 		end
 	end
+end
+
+local function hideAllPlayerLabels()
+	for _, entry in pairs(ModelCache) do
+		if entry.Player and entry.Label and entry.Label.Visible then
+			entry.Label.Visible = false
+		end
+	end
+end
+
+local function hideAllEntityLabels()
+	for _, entry in pairs(ModelCache) do
+		if (not entry.Player) and entry.Label and entry.Label.Visible then
+			entry.Label.Visible = false
+		end
+	end
+end
+
+local function resolveEntryAnchor(entry, model)
+	local head = model:FindFirstChild("Head")
+	if head and head:IsA("BasePart") then
+		entry.Anchor = head
+		entry.AnchorOffset = 1.35
+		entry.HeadPart = head
+		return
+	end
+
+	local root = model:FindFirstChild("HumanoidRootPart") or model.PrimaryPart
+	if root and root:IsA("BasePart") then
+		entry.Anchor = root
+		entry.AnchorOffset = 3
+		local headPart = model:FindFirstChild("Head")
+		entry.HeadPart = (headPart and headPart:IsA("BasePart")) and headPart or nil
+		return
+	end
+
+	entry.Anchor = nil
+	entry.AnchorOffset = 0
+	entry.HeadPart = nil
 end
 
 local Window = Rayfield:CreateWindow({
@@ -396,6 +432,9 @@ MainTab:CreateToggle({
 	Flag = "PlayerNameESP",
 	Callback = function(Value)
 		Settings.PlayerESP = Value
+		if not Value then
+			hideAllPlayerLabels()
+		end
 	end,
 })
 
@@ -415,6 +454,7 @@ MainTab:CreateColorPicker({
 	Flag = "EnemyColor",
 	Callback = function(Value)
 		Colors.Enemy = Value
+		refreshEntryColors()
 	end,
 })
 
@@ -424,6 +464,7 @@ MainTab:CreateColorPicker({
 	Flag = "TeammateColor",
 	Callback = function(Value)
 		Colors.Teammate = Value
+		refreshEntryColors()
 	end,
 })
 
@@ -435,6 +476,9 @@ MainTab:CreateToggle({
 	Flag = "EntityNameESP",
 	Callback = function(Value)
 		Settings.EntityESP = Value
+		if not Value then
+			hideAllEntityLabels()
+		end
 	end,
 })
 
@@ -444,6 +488,7 @@ MainTab:CreateColorPicker({
 	Flag = "EntityColor",
 	Callback = function(Value)
 		Colors.Entity = Value
+		refreshEntryColors()
 	end,
 })
 
@@ -456,6 +501,7 @@ MainTab:CreateSlider({
 	Flag = "ESPMaxDistance",
 	Callback = function(Value)
 		Settings.ESPMaxDistance = Value
+		maxEspDistanceSq = Value * Value
 	end,
 })
 
@@ -498,6 +544,7 @@ MainTab:CreateToggle({
 	Flag = "FOVCircleVisible",
 	Callback = function(Value)
 		Settings.FOVCircle = Value
+		FOVCircle.Visible = Value
 	end,
 })
 
@@ -522,12 +569,13 @@ MainTab:CreateSlider({
 	Flag = "AimAssistFOV",
 	Callback = function(Value)
 		Settings.AimFOV = Value
+		FOVCircle.Radius = Value
 	end,
 })
 
 MainTab:CreateParagraph({
 	Title = "Werking",
-	Content = "ESP draait op 60 Hz met caches en afstandsfilters. Team/squad-check is gecached (geen zware checks per frame) en wordt live + elke 5 seconden ververst.",
+	Content = "ESP draait op 60 Hz met caches en afstandsfilters. Team/squad-check is gecached en wordt live + elke 5 seconden ververst. ESP gebruikt gecachte anchors voor minder per-frame werk.",
 })
 
 local CloseTab = Window:CreateTab("Afsluiten", 4483362458)
@@ -595,24 +643,6 @@ local function showLabel(label, position)
 	if not label.Visible then
 		label.Visible = true
 	end
-end
-
-local function getCharacterAnchor(model)
-	if not model then
-		return nil, 0
-	end
-
-	local head = model:FindFirstChild("Head")
-	if head and head:IsA("BasePart") then
-		return head, 1.35
-	end
-
-	local root = model:FindFirstChild("HumanoidRootPart") or model.PrimaryPart
-	if root and root:IsA("BasePart") then
-		return root, 3
-	end
-
-	return nil, 0
 end
 
 local function isAlive(humanoid)
@@ -753,12 +783,16 @@ local function registerModel(model, humanoid)
 			Humanoid = nil,
 			Color = nil,
 			Text = nil,
+			Anchor = nil,
+			AnchorOffset = 0,
+			HeadPart = nil,
 		}
 		ModelCache[model] = entry
 	end
 
 	entry.Humanoid = humanoid
 	entry.Player = player
+	resolveEntryAnchor(entry, model)
 
 	local text = getDisplayText(player, model)
 	if entry.Text ~= text then
@@ -793,12 +827,52 @@ end
 
 local function refreshModelCache()
 	for model, entry in pairs(ModelCache) do
-		local humanoid = model.Parent and model:FindFirstChildOfClass("Humanoid") or nil
-
-		if not humanoid or model == LocalPlayer.Character then
+		if not model.Parent then
 			removeModelEntry(model)
 		else
-			registerModel(model, humanoid)
+			local humanoid = model:FindFirstChildOfClass("Humanoid")
+			if not humanoid or model == LocalPlayer.Character then
+				removeModelEntry(model)
+			else
+				entry.Humanoid = humanoid
+
+				-- Alleen anchor verversen als hij weg is (goedkoop pad).
+				local anchor = entry.Anchor
+				if not anchor or anchor.Parent == nil then
+					resolveEntryAnchor(entry, model)
+				else
+					-- Head-part kan later verschijnen; lichte check.
+					if not entry.HeadPart or entry.HeadPart.Parent == nil then
+						local headPart = model:FindFirstChild("Head")
+						entry.HeadPart = (headPart and headPart:IsA("BasePart")) and headPart or nil
+					end
+				end
+
+				-- Speler-resolutie bijwerken voor unresolved/late-gekoppelde modellen.
+				if not entry.Player then
+					local player = resolvePlayerFromModel(model)
+					if player == LocalPlayer then
+						removeModelEntry(model)
+						continue
+					end
+					if player then
+						entry.Player = player
+						local text = getDisplayText(player, model)
+						if entry.Text ~= text then
+							entry.Text = text
+							entry.Label.Text = text
+						end
+						local color = getColorForEntry(entry)
+						if entry.Color ~= color then
+							entry.Color = color
+							entry.Label.Color = color
+						end
+						unresolvedModels[model] = nil
+					else
+						unresolvedModels[model] = true
+					end
+				end
+			end
 		end
 	end
 
@@ -962,31 +1036,51 @@ local function getCrosshairPosition(camera)
 end
 
 local function updateFOVCircle(crosshair)
-	FOVCircle.Visible = Settings.FOVCircle
+	if not Settings.FOVCircle then
+		if FOVCircle.Visible then
+			FOVCircle.Visible = false
+		end
+		return
+	end
+
+	if not FOVCircle.Visible then
+		FOVCircle.Visible = true
+	end
+
 	FOVCircle.Position = crosshair
-	FOVCircle.Radius = Settings.AimFOV
+	-- Radius wordt bij slider/toggle gezet; dit is alleen een veilige sync.
+	if FOVCircle.Radius ~= Settings.AimFOV then
+		FOVCircle.Radius = Settings.AimFOV
+	end
 end
 
 local function updateESP(camera, cameraPosition, maxDistanceSquared)
+	local playerESP = Settings.PlayerESP
+	local entityESP = Settings.EntityESP
+
 	for model, entry in pairs(ModelCache) do
 		local label = entry.Label
-		local enabled = entry.Player and Settings.PlayerESP or Settings.EntityESP
-		local color = getColorForEntry(entry)
+		local isPlayerEntry = entry.Player ~= nil
+		local enabled = isPlayerEntry and playerESP or ((not isPlayerEntry) and entityESP)
 
-		if entry.Color ~= color then
+		-- Kleur alleen aanpassen als hij echt verandert (cache in refresh/toggles).
+		local color = entry.Color
+		if color == nil then
+			color = getColorForEntry(entry)
 			entry.Color = color
 			label.Color = color
 		end
 
 		if enabled and isAlive(entry.Humanoid) then
-			local anchor, offset = getCharacterAnchor(model)
-
-			if anchor and squaredDistance(anchor.Position, cameraPosition) <= maxDistanceSquared then
-				local point, onScreen = camera:WorldToViewportPoint(anchor.Position + Vector3.new(0, offset, 0))
-
-				if onScreen and point.Z > 0 then
-					showLabel(label, Vector2.new(point.X, point.Y))
-					continue
+			local anchor = entry.Anchor
+			if anchor and anchor.Parent ~= nil then
+				local anchorPos = anchor.Position
+				if squaredDistance(anchorPos, cameraPosition) <= maxDistanceSquared then
+					local point, onScreen = camera:WorldToViewportPoint(anchorPos + Vector3.new(0, entry.AnchorOffset or 0, 0))
+					if onScreen and point.Z > 0 then
+						showLabel(label, Vector2.new(point.X, point.Y))
+						continue
+					end
 				end
 			end
 		end
@@ -1017,23 +1111,28 @@ local function findAimTarget(camera, crosshair)
 	table.clear(candidateOrder)
 
 	local cameraPosition = camera.CFrame.Position
-	local aimMaxDistanceSquared = AIM_MAX_DISTANCE * AIM_MAX_DISTANCE
+	local maxFov = Settings.AimFOV
 
 	for model, entry in pairs(ModelCache) do
 		if entry.Player and not isTeammate(entry.Player) then
-			local head = model:FindFirstChild("Head")
+			local head = entry.HeadPart
+			if (not head or head.Parent == nil) then
+				local h = model:FindFirstChild("Head")
+				head = (h and h:IsA("BasePart")) and h or nil
+				entry.HeadPart = head
+			end
 
-			if head and head:IsA("BasePart") and isAlive(entry.Humanoid) then
+			if head and isAlive(entry.Humanoid) then
 				local headPosition = head.Position
 
-				if squaredDistance(headPosition, cameraPosition) <= aimMaxDistanceSquared then
+				if squaredDistance(headPosition, cameraPosition) <= AIM_MAX_DISTANCE_SQ then
 					local point, onScreen = camera:WorldToViewportPoint(headPosition)
 
 					if onScreen and point.Z > 0 then
 						local screenPoint = Vector2.new(point.X, point.Y)
 						local screenDistance = (screenPoint - crosshair).Magnitude
 
-						if screenDistance <= Settings.AimFOV then
+						if screenDistance <= maxFov then
 							addAimCandidate(model, head, screenPoint, screenDistance)
 						end
 					end
@@ -1231,7 +1330,6 @@ local function watchPlayer(player)
 
 	pcall(function()
 		trackConnection(player.AttributeChanged:Connect(function()
-			-- Goedkoop pad: alleen deze speler herberekenen (geen volledige scan per frame).
 			if player == LocalPlayer then
 				refreshTeamState()
 			else
@@ -1301,11 +1399,9 @@ trackConnection(RunService.RenderStepped:Connect(function(dt)
 	end
 
 	local cameraPosition = camera.CFrame.Position
-	local maxDistanceSquared = Settings.ESPMaxDistance * Settings.ESPMaxDistance
-
-	updateESP(camera, cameraPosition, maxDistanceSquared)
-
 	local crosshair = getCrosshairPosition(camera)
+
+	updateESP(camera, cameraPosition, maxEspDistanceSq)
 	updateFOVCircle(crosshair)
 	updateAimAssist(camera, crosshair, elapsed)
 end))
