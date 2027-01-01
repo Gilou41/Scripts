@@ -77,6 +77,7 @@ local unresolvedModels = setmetatable({}, { __mode = "k" })
 local nameToPlayer = {}
 local displayNameToPlayer = {}
 local watchedPlayers = {}
+local teammateCache = {} -- [Player] = boolean
 
 local function trackConnection(connection)
 	table.insert(connections, connection)
@@ -125,6 +126,250 @@ local function protectRayfieldInterface()
 	end
 end
 
+local function isValidTeamSignalValue(value)
+	local valueType = typeof(value)
+
+	if valueType == "string" then
+		return value ~= "" and value ~= "0" and string.lower(value) ~= "none" and string.lower(value) ~= "null"
+	end
+
+	if valueType == "number" then
+		return value ~= 0
+	end
+
+	if valueType == "boolean" then
+		return value == true
+	end
+
+	if valueType == "Instance" then
+		return value ~= nil
+	end
+
+	return false
+end
+
+local function getSignalFromContainer(container, name)
+	if not container then
+		return nil
+	end
+
+	local okAttr, attr = pcall(function()
+		return container:GetAttribute(name)
+	end)
+	if okAttr and isValidTeamSignalValue(attr) then
+		return attr
+	end
+
+	local child = container:FindFirstChild(name)
+	if not child then
+		return nil
+	end
+
+	if child:IsA("StringValue") or child:IsA("IntValue") or child:IsA("NumberValue") or child:IsA("BoolValue") or child:IsA("ObjectValue") then
+		local okValue, value = pcall(function()
+			return child.Value
+		end)
+		if okValue and isValidTeamSignalValue(value) then
+			return value
+		end
+	end
+
+	if child:IsA("Folder") or child:IsA("Configuration") or child:IsA("Model") then
+		return child
+	end
+
+	return nil
+end
+
+local function getTeamSignal(player)
+	if not player then
+		return nil
+	end
+
+	local character = player.Character
+	for _, name in ipairs(TEAM_SIGNAL_NAMES) do
+		local value = getSignalFromContainer(player, name)
+		if value ~= nil then
+			return name, value
+		end
+
+		if character then
+			value = getSignalFromContainer(character, name)
+			if value ~= nil then
+				return name, value
+			end
+		end
+	end
+
+	return nil
+end
+
+local function sameTeamSignal(a, b)
+	local nameA, valueA = getTeamSignal(a)
+	if not nameA then
+		return false
+	end
+
+	local nameB, valueB = getTeamSignal(b)
+	if not nameB then
+		return false
+	end
+
+	if nameA == nameB or typeof(valueA) == typeof(valueB) then
+		local ok, same = pcall(function()
+			return valueA == valueB
+		end)
+		return ok and same == true
+	end
+
+	return false
+end
+
+local function computeIsTeammate(player)
+	if not player or player == LocalPlayer then
+		return false
+	end
+
+	local okMyTeam, myTeam = pcall(function() return LocalPlayer.Team end)
+	local okTheirTeam, theirTeam = pcall(function() return player.Team end)
+	if not okMyTeam then myTeam = nil end
+	if not okTheirTeam then theirTeam = nil end
+
+	-- Roblox Teams (betrouwbaarst als beide Team-objecten bestaan).
+	if myTeam ~= nil and theirTeam ~= nil then
+		local okSame, same = pcall(function()
+			return myTeam == theirTeam
+		end)
+		return okSame and same == true
+	end
+
+	-- Squad/party/guild custom signalen (voor games zoals Guild Wars).
+	if sameTeamSignal(LocalPlayer, player) then
+		return true
+	end
+
+	-- Als maar één kant een Roblox Team-object heeft en geen squad-match: geen teammate.
+	if (myTeam ~= nil) ~= (theirTeam ~= nil) then
+		return false
+	end
+
+	-- Geen Team-objecten en geen squad-signal: fallback op TeamColor.
+	local okMyColor, myColor = pcall(function() return LocalPlayer.TeamColor end)
+	local okTheirColor, theirColor = pcall(function() return player.TeamColor end)
+	if not okMyColor or not okTheirColor then
+		return false
+	end
+
+	local okSameColor, sameColor = pcall(function() return myColor == theirColor end)
+	if not okSameColor or not sameColor then
+		return false
+	end
+
+	-- FFA-guard: beide Neutral + geen Teams in de service => niet automatisch teammate.
+	local myNeutral = (LocalPlayer.Neutral == true)
+	local theirNeutral = (player.Neutral == true)
+	if myNeutral and theirNeutral then
+		local okTeams, teamList = pcall(function() return Teams:GetTeams() end)
+		if okTeams and type(teamList) == "table" and #teamList > 0 then
+			return true
+		end
+		return false
+	end
+
+	return true
+end
+
+local function refreshAllTeammateCache()
+	table.clear(teammateCache)
+	for _, player in ipairs(Players:GetPlayers()) do
+		if player ~= LocalPlayer then
+			teammateCache[player] = computeIsTeammate(player)
+		end
+	end
+end
+
+local function updateTeammateCache(player)
+	if not player or player == LocalPlayer then
+		return
+	end
+	teammateCache[player] = computeIsTeammate(player)
+end
+
+local function isTeammate(player)
+	if not Settings.TeamCheck or not player or player == LocalPlayer then
+		return false
+	end
+
+	local cached = teammateCache[player]
+	if cached == nil then
+		cached = computeIsTeammate(player)
+		teammateCache[player] = cached
+	end
+	return cached
+end
+
+local function getColorForEntry(entry)
+	if entry.Player then
+		if isTeammate(entry.Player) then
+			return Colors.Teammate
+		end
+		return Colors.Enemy
+	end
+	return Colors.Entity
+end
+
+local function rebuildPlayerIndexes()
+	table.clear(nameToPlayer)
+	table.clear(displayNameToPlayer)
+
+	for _, player in ipairs(Players:GetPlayers()) do
+		local name = string.lower(player.Name or "")
+		local display = string.lower(player.DisplayName or "")
+
+		if name ~= "" then
+			nameToPlayer[name] = player
+		end
+
+		if display ~= "" then
+			displayNameToPlayer[display] = player
+			nameToPlayer[display] = player
+		end
+	end
+end
+
+local function refreshEntryColors()
+	for _, entry in pairs(ModelCache) do
+		if entry.Player and entry.Label then
+			local color = getColorForEntry(entry)
+			if entry.Color ~= color then
+				entry.Color = color
+				entry.Label.Color = color
+			end
+		end
+	end
+end
+
+local function refreshTeamState()
+	-- Volledige refresh (5s poll / local player team change): goedkoop genoeg buiten render-loop.
+	rebuildPlayerIndexes()
+	refreshAllTeammateCache()
+	refreshEntryColors()
+end
+
+local function refreshPlayerTeamState(player)
+	-- Alleen één speler opnieuw berekenen (sneller bij individuele team-wissel).
+	updateTeammateCache(player)
+	for _, entry in pairs(ModelCache) do
+		if entry.Player == player and entry.Label then
+			local color = getColorForEntry(entry)
+			if entry.Color ~= color then
+				entry.Color = color
+				entry.Label.Color = color
+			end
+		end
+	end
+end
+
 local Window = Rayfield:CreateWindow({
 	Name = "Guild wars ESP + Aim assist",
 	LoadingTitle = "Guild wars ESP + Aim assist",
@@ -160,6 +405,7 @@ MainTab:CreateToggle({
 	Flag = "TeamCheck",
 	Callback = function(Value)
 		Settings.TeamCheck = Value
+		refreshTeamState()
 	end,
 })
 
@@ -281,7 +527,7 @@ MainTab:CreateSlider({
 
 MainTab:CreateParagraph({
 	Title = "Werking",
-	Content = "ESP draait op 60 Hz met caches en afstandsfilters. Teamcheck gebruikt Roblox Team/TeamColor en squad/party-attributen (voor games zoals Guild Wars). Teams worden live en elke 5 seconden opnieuw gecontroleerd.",
+	Content = "ESP draait op 60 Hz met caches en afstandsfilters. Team/squad-check is gecached (geen zware checks per frame) en wordt live + elke 5 seconden ververst.",
 })
 
 local CloseTab = Window:CreateTab("Afsluiten", 4483362458)
@@ -376,194 +622,6 @@ local function isAlive(humanoid)
 
 	local health = humanoid.Health
 	return health ~= health or health > 0
-end
-
-local function isValidTeamSignalValue(value)
-	local valueType = typeof(value)
-
-	if valueType == "string" then
-		return value ~= "" and value ~= "0" and string.lower(value) ~= "none" and string.lower(value) ~= "null"
-	end
-
-	if valueType == "number" then
-		return value ~= 0
-	end
-
-	if valueType == "boolean" then
-		return value == true
-	end
-
-	if valueType == "Instance" then
-		return value ~= nil
-	end
-
-	return false
-end
-
-local function getSignalFromContainer(container, name)
-	if not container then
-		return nil
-	end
-
-	local okAttr, attr = pcall(function()
-		return container:GetAttribute(name)
-	end)
-	if okAttr and isValidTeamSignalValue(attr) then
-		return attr
-	end
-
-	local child = container:FindFirstChild(name)
-	if not child then
-		return nil
-	end
-
-	if child:IsA("StringValue") or child:IsA("IntValue") or child:IsA("NumberValue") or child:IsA("BoolValue") or child:IsA("ObjectValue") then
-		local okValue, value = pcall(function()
-			return child.Value
-		end)
-		if okValue and isValidTeamSignalValue(value) then
-			return value
-		end
-	end
-
-	-- Soms is het object zelf de "squad" (zelfde Instance = zelfde squad).
-	if child:IsA("Folder") or child:IsA("Configuration") or child:IsA("Model") then
-		return child
-	end
-
-	return nil
-end
-
-local function getTeamSignal(player)
-	if not player then
-		return nil
-	end
-
-	for _, name in ipairs(TEAM_SIGNAL_NAMES) do
-		local value = getSignalFromContainer(player, name)
-		if value ~= nil then
-			return name, value
-		end
-
-		local character = player.Character
-		if character then
-			value = getSignalFromContainer(character, name)
-			if value ~= nil then
-				return name, value
-			end
-		end
-	end
-
-	return nil
-end
-
-local function sameTeamSignal(a, b)
-	local nameA, valueA = getTeamSignal(a)
-	if not nameA then
-		return false
-	end
-
-	local nameB, valueB = getTeamSignal(b)
-	if not nameB then
-		return false
-	end
-
-	-- Match op dezelfde signaalnaam of dezelfde waarde bron; belangrijkste is dezelfde waarde.
-	if nameA == nameB or typeof(valueA) == typeof(valueB) then
-		local ok, same = pcall(function()
-			return valueA == valueB
-		end)
-		return ok and same
-	end
-
-	return false
-end
-
-local function isTeammate(player)
-	if not Settings.TeamCheck or not player or player == LocalPlayer then
-		return false
-	end
-
-	local okMyTeam, myTeam = pcall(function() return LocalPlayer.Team end)
-	local okTheirTeam, theirTeam = pcall(function() return player.Team end)
-	if not okMyTeam then myTeam = nil end
-	if not okTheirTeam then theirTeam = nil end
-
-	-- Roblox Teams (betrouwbaarst als beide Team-objecten bestaan).
-	if myTeam ~= nil and theirTeam ~= nil then
-		local okSame, same = pcall(function()
-			return myTeam == theirTeam
-		end)
-		if okSame and same == true then
-			return true
-		end
-		-- Verschillende Team-objecten = geen teammate.
-		return false
-	end
-
-	-- Squad/party/guild custom signalen (voor games zoals Guild Wars).
-	if sameTeamSignal(LocalPlayer, player) then
-		return true
-	end
-
-	-- Als maar één kant een Roblox Team-object heeft en geen squad-match: geen teammate.
-	if (myTeam ~= nil) ~= (theirTeam ~= nil) then
-		return false
-	end
-
-	-- Geen Team-objecten en geen squad-signal: fallback op TeamColor.
-	local okMyColor, myColor = pcall(function() return LocalPlayer.TeamColor end)
-	local okTheirColor, theirColor = pcall(function() return player.TeamColor end)
-	if not okMyColor or not okTheirColor then
-		return false
-	end
-
-	local okSameColor, sameColor = pcall(function() return myColor == theirColor end)
-	if not okSameColor or not sameColor then
-		return false
-	end
-
-	-- FFA-guard: beide Neutral + geen Teams in de service => niet automatisch teammate.
-	local myNeutral = (LocalPlayer.Neutral == true)
-	local theirNeutral = (player.Neutral == true)
-	if myNeutral and theirNeutral then
-		local okTeams, teamList = pcall(function() return Teams:GetTeams() end)
-		if okTeams and type(teamList) == "table" and #teamList > 0 then
-			return true
-		end
-		return false
-	end
-
-	return true
-end
-
-local function getColorForEntry(entry)
-	if entry.Player then
-		if isTeammate(entry.Player) then
-			return Colors.Teammate
-		end
-		return Colors.Enemy
-	end
-	return Colors.Entity
-end
-
-local function rebuildPlayerIndexes()
-	table.clear(nameToPlayer)
-	table.clear(displayNameToPlayer)
-
-	for _, player in ipairs(Players:GetPlayers()) do
-		local name = string.lower(player.Name or "")
-		local display = string.lower(player.DisplayName or "")
-
-		if name ~= "" then
-			nameToPlayer[name] = player
-		end
-
-		if display ~= "" then
-			displayNameToPlayer[display] = player
-			nameToPlayer[display] = player
-		end
-	end
 end
 
 local function containsNameToken(text, key)
@@ -745,21 +803,6 @@ local function refreshModelCache()
 	end
 
 	retryUnresolved()
-end
-
-local function refreshTeamColors()
-	-- Elke 5s: spelerindex + team/squad-kleur opnieuw controleren (nieuwe team/squad-joins).
-	rebuildPlayerIndexes()
-
-	for _, entry in pairs(ModelCache) do
-		if entry.Player and entry.Label then
-			local color = getColorForEntry(entry)
-			if entry.Color ~= color then
-				entry.Color = color
-				entry.Label.Color = color
-			end
-		end
-	end
 end
 
 local function clearAllLabels()
@@ -1152,6 +1195,7 @@ unloadScript = function()
 	table.clear(nameToPlayer)
 	table.clear(displayNameToPlayer)
 	table.clear(watchedPlayers)
+	table.clear(teammateCache)
 	table.clear(candidatePool)
 	table.clear(candidateOrder)
 	resetAimRemainder()
@@ -1165,36 +1209,40 @@ local function watchPlayer(player)
 	end
 	watchedPlayers[player] = true
 
+	local function onTeamMaybeChanged()
+		if player == LocalPlayer then
+			refreshTeamState()
+		else
+			refreshPlayerTeamState(player)
+		end
+	end
+
 	trackConnection(player:GetPropertyChangedSignal("DisplayName"):Connect(function()
 		rebuildPlayerIndexes()
 	end))
 
-	-- Team/squad wissels live oppikken (en de 5s poll vangt gemiste replicatie op).
-	trackConnection(player:GetPropertyChangedSignal("Team"):Connect(function()
-		refreshTeamColors()
-	end))
-
-	trackConnection(player:GetPropertyChangedSignal("TeamColor"):Connect(function()
-		refreshTeamColors()
-	end))
-
-	trackConnection(player:GetPropertyChangedSignal("Neutral"):Connect(function()
-		refreshTeamColors()
-	end))
+	trackConnection(player:GetPropertyChangedSignal("Team"):Connect(onTeamMaybeChanged))
+	trackConnection(player:GetPropertyChangedSignal("TeamColor"):Connect(onTeamMaybeChanged))
+	trackConnection(player:GetPropertyChangedSignal("Neutral"):Connect(onTeamMaybeChanged))
 
 	trackConnection(player.CharacterAdded:Connect(function()
-		task.defer(refreshTeamColors)
+		task.defer(onTeamMaybeChanged)
 	end))
 
-	-- Als de game squad/team als attribute op de player zet, pakken we dat ook live op.
 	pcall(function()
 		trackConnection(player.AttributeChanged:Connect(function()
-			refreshTeamColors()
+			-- Goedkoop pad: alleen deze speler herberekenen (geen volledige scan per frame).
+			if player == LocalPlayer then
+				refreshTeamState()
+			else
+				refreshPlayerTeamState(player)
+			end
 		end))
 	end)
 end
 
 rebuildPlayerIndexes()
+refreshAllTeammateCache()
 
 for _, player in ipairs(Players:GetPlayers()) do
 	watchPlayer(player)
@@ -1203,12 +1251,16 @@ end
 trackConnection(Players.PlayerAdded:Connect(function(player)
 	watchPlayer(player)
 	rebuildPlayerIndexes()
-	task.defer(retryUnresolved)
-	task.defer(refreshTeamColors)
+	task.defer(function()
+		updateTeammateCache(player)
+		refreshPlayerTeamState(player)
+		retryUnresolved()
+	end)
 end))
 
 trackConnection(Players.PlayerRemoving:Connect(function(player)
 	watchedPlayers[player] = nil
+	teammateCache[player] = nil
 	rebuildPlayerIndexes()
 end))
 
@@ -1224,7 +1276,7 @@ local function startLoop(callback, interval)
 end
 
 startLoop(refreshModelCache, 1)
-startLoop(refreshTeamColors, 5) -- elke 5 seconden: check of iemand nieuw in hetzelfde team/squad zit
+startLoop(refreshTeamState, 5) -- elke 5 seconden: check of iemand nieuw in hetzelfde team/squad zit
 
 local updateElapsed = 0
 
