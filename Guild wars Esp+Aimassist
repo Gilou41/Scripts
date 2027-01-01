@@ -1,13 +1,14 @@
 -- ESP: 60 Hz
 -- Aim assist en FOV-circle: maximaal 60 Hz
 -- Geen terugkerende Workspace:GetDescendants()-scans.
--- Personages worden via één model-cache bijgewerkt en herkend via
+-- Personages worden via een model-cache bijgewerkt en herkend via
 -- GetPlayerFromCharacter, Humanoid.DisplayName, UserId-attributen en naam-matching.
 -- Rayfield wordt waar mogelijk naar gethui() verplaatst (best-effort, geen echte streamproof).
 
 local Rayfield = loadstring(game:HttpGet("https://sirius.menu/rayfield"))()
 
 local Players = game:GetService("Players")
+local Teams = game:GetService("Teams")
 local RunService = game:GetService("RunService")
 local UserInputService = game:GetService("UserInputService")
 local Workspace = game:GetService("Workspace")
@@ -21,9 +22,21 @@ local UPDATE_INTERVAL = 1 / 60
 local AIM_MAX_DISTANCE = 1200
 local MAX_AIM_CANDIDATES = 5
 
+local TEAM_SIGNAL_NAMES = {
+	"Squad", "SquadId", "SquadID", "SquadName", "SquadCode",
+	"Party", "PartyId", "PartyID", "PartyName",
+	"TeamId", "TeamID", "TeamName",
+	"Guild", "GuildId", "GuildID", "GuildName",
+	"Crew", "CrewId", "CrewID",
+	"Clan", "ClanId", "ClanID",
+	"Faction", "FactionId", "FactionID",
+	"Group", "GroupId", "GroupID",
+}
+
 local Settings = {
 	PlayerESP = true,
 	EntityESP = true,
+	TeamCheck = true,
 	AimAssist = false,
 	AimStrength = 0.07,
 	AimFOV = 140,
@@ -34,7 +47,8 @@ local Settings = {
 }
 
 local Colors = {
-	Player = Color3.fromRGB(85, 255, 125),
+	Enemy = Color3.fromRGB(85, 255, 125),
+	Teammate = Color3.fromRGB(85, 170, 255),
 	Entity = Color3.fromRGB(255, 170, 65),
 }
 
@@ -62,7 +76,7 @@ local ModelCache = {}
 local unresolvedModels = setmetatable({}, { __mode = "k" })
 local nameToPlayer = {}
 local displayNameToPlayer = {}
-local playerConnections = {}
+local watchedPlayers = {}
 
 local function trackConnection(connection)
 	table.insert(connections, connection)
@@ -75,10 +89,10 @@ local function resetAimRemainder()
 end
 
 local function squaredDistance(a, b)
-	local x = a.X - b.X
-	local y = a.Y - b.Y
-	local z = a.Z - b.Z
-	return x * x + y * y + z * z
+	local dx = a.X - b.X
+	local dy = a.Y - b.Y
+	local dz = a.Z - b.Z
+	return dx * dx + dy * dy + dz * dz
 end
 
 local function getProtectedGuiParent()
@@ -86,7 +100,6 @@ local function getProtectedGuiParent()
 	if ok and typeof(hui) == "Instance" then
 		return hui
 	end
-
 	return CoreGui
 end
 
@@ -113,14 +126,14 @@ local function protectRayfieldInterface()
 end
 
 local Window = Rayfield:CreateWindow({
-	Name = "⚔️ Guild wars esp + Aim assist 🎯",
-	LoadingTitle = "⚔️ Guild wars esp + Aim assist 🎯",
-	LoadingSubtitle = "⚡ ESP actief bij start",
+	Name = "Guild wars ESP + Aim assist",
+	LoadingTitle = "Guild wars ESP + Aim assist",
+	LoadingSubtitle = "ESP actief bij start",
 	Theme = "Default",
 	ConfigurationSaving = {
-		Enabled = false,
+		Enabled = true,
 		FolderName = "GuildWarsESP_AimAssist",
-		FileName = "MainSettings",
+		FileName = "MainSettings_v2",
 	},
 	Discord = {
 		Enabled = false,
@@ -128,51 +141,86 @@ local Window = Rayfield:CreateWindow({
 	KeySystem = false,
 })
 
-local MainTab = Window:CreateTab("🏠 Main", 4483362458)
+local MainTab = Window:CreateTab("Main", 4483362458)
 
-MainTab:CreateSection("🟢 Speler-ESP")
+MainTab:CreateSection("Speler-ESP")
 
 MainTab:CreateToggle({
-	Name = "👤 Naam-ESP op spelers",
-	CurrentValue = true,
+	Name = "Naam-ESP op spelers",
+	CurrentValue = Settings.PlayerESP,
 	Flag = "PlayerNameESP",
 	Callback = function(Value)
 		Settings.PlayerESP = Value
 	end,
 })
 
-MainTab:CreateSection("🟠 Entity-ESP")
+MainTab:CreateToggle({
+	Name = "Teamcheck (ESP + Aim assist)",
+	CurrentValue = Settings.TeamCheck,
+	Flag = "TeamCheck",
+	Callback = function(Value)
+		Settings.TeamCheck = Value
+	end,
+})
+
+MainTab:CreateColorPicker({
+	Name = "Kleur vijand/speler",
+	Color = Colors.Enemy,
+	Flag = "EnemyColor",
+	Callback = function(Value)
+		Colors.Enemy = Value
+	end,
+})
+
+MainTab:CreateColorPicker({
+	Name = "Kleur teammate",
+	Color = Colors.Teammate,
+	Flag = "TeammateColor",
+	Callback = function(Value)
+		Colors.Teammate = Value
+	end,
+})
+
+MainTab:CreateSection("Entity-ESP")
 
 MainTab:CreateToggle({
-	Name = "🤖 Naam-ESP op bots/entities",
-	CurrentValue = true,
+	Name = "Naam-ESP op bots/entities",
+	CurrentValue = Settings.EntityESP,
 	Flag = "EntityNameESP",
 	Callback = function(Value)
 		Settings.EntityESP = Value
 	end,
 })
 
+MainTab:CreateColorPicker({
+	Name = "Kleur entity/bot",
+	Color = Colors.Entity,
+	Flag = "EntityColor",
+	Callback = function(Value)
+		Colors.Entity = Value
+	end,
+})
+
 MainTab:CreateSlider({
-	Name = "📡 ESP maximum afstand",
+	Name = "ESP maximum afstand",
 	Range = {100, 1500},
 	Increment = 50,
 	Suffix = " studs",
-	CurrentValue = 500,
+	CurrentValue = Settings.ESPMaxDistance,
 	Flag = "ESPMaxDistance",
 	Callback = function(Value)
 		Settings.ESPMaxDistance = Value
 	end,
 })
 
-MainTab:CreateSection("🎯 Aim assist")
+MainTab:CreateSection("Aim assist")
 
 MainTab:CreateToggle({
-	Name = "🎯 Aim assist inschakelen",
-	CurrentValue = false,
+	Name = "Aim assist inschakelen",
+	CurrentValue = Settings.AimAssist,
 	Flag = "AimAssistEnabled",
 	Callback = function(Value)
 		Settings.AimAssist = Value
-
 		if not Value then
 			resetAimRemainder()
 		end
@@ -180,8 +228,8 @@ MainTab:CreateToggle({
 })
 
 MainTab:CreateToggle({
-	Name = "🖱️ Alleen met rechtermuisknop (RMB)",
-	CurrentValue = true,
+	Name = "Alleen met rechtermuisknop (RMB)",
+	CurrentValue = Settings.RequireRightMouse,
 	Flag = "AimAssistRequireRMB",
 	Callback = function(Value)
 		Settings.RequireRightMouse = Value
@@ -190,8 +238,8 @@ MainTab:CreateToggle({
 })
 
 MainTab:CreateToggle({
-	Name = "🧱 Wall check",
-	CurrentValue = true,
+	Name = "Wall check",
+	CurrentValue = Settings.WallCheck,
 	Flag = "AimAssistWallCheck",
 	Callback = function(Value)
 		Settings.WallCheck = Value
@@ -199,8 +247,8 @@ MainTab:CreateToggle({
 })
 
 MainTab:CreateToggle({
-	Name = "⭕ FOV-circle zichtbaar",
-	CurrentValue = true,
+	Name = "FOV-circle zichtbaar",
+	CurrentValue = Settings.FOVCircle,
 	Flag = "FOVCircleVisible",
 	Callback = function(Value)
 		Settings.FOVCircle = Value
@@ -208,11 +256,11 @@ MainTab:CreateToggle({
 })
 
 MainTab:CreateSlider({
-	Name = "💪 Aim assist sterkte",
+	Name = "Aim assist sterkte",
 	Range = {0.02, 0.25},
 	Increment = 0.01,
 	Suffix = "",
-	CurrentValue = 0.07,
+	CurrentValue = Settings.AimStrength,
 	Flag = "AimAssistStrengthSoft",
 	Callback = function(Value)
 		Settings.AimStrength = Value
@@ -220,11 +268,11 @@ MainTab:CreateSlider({
 })
 
 MainTab:CreateSlider({
-	Name = "📏 Aim assist FOV",
+	Name = "Aim assist FOV",
 	Range = {40, 400},
 	Increment = 10,
 	Suffix = " px",
-	CurrentValue = 140,
+	CurrentValue = Settings.AimFOV,
 	Flag = "AimAssistFOV",
 	Callback = function(Value)
 		Settings.AimFOV = Value
@@ -232,21 +280,21 @@ MainTab:CreateSlider({
 })
 
 MainTab:CreateParagraph({
-	Title = "✨ Werking",
-	Content = "⚡ ESP draait op 60 Hz met caches en afstandsfilters. 📡 Een lagere ESP-afstand beperkt het aantal zichtbare labels. 🧱 De wall check gebruikt gedeelde raycastdata en korte caching. 🖱️ RMB-toggle vereist ingehouden rechtermuisknop.",
+	Title = "Werking",
+	Content = "ESP draait op 60 Hz met caches en afstandsfilters. Teamcheck gebruikt Roblox Team/TeamColor en squad/party-attributen (voor games zoals Guild Wars). Teams worden live en elke 5 seconden opnieuw gecontroleerd.",
 })
 
-local CloseTab = Window:CreateTab("🛑 Afsluiten", 4483362458)
+local CloseTab = Window:CreateTab("Afsluiten", 4483362458)
 
-CloseTab:CreateSection("⚙️ Script")
+CloseTab:CreateSection("Script")
 
 CloseTab:CreateParagraph({
-	Title = "🚪 Volledig afsluiten",
-	Content = "💥 Stopt alle loops, verbindingen en ESP en verwijdert de complete interface.",
+	Title = "Volledig afsluiten",
+	Content = "Stopt alle loops, verbindingen, ESP en verwijdert de complete interface.",
 })
 
 CloseTab:CreateButton({
-	Name = "❌ Script volledig afsluiten",
+	Name = "Script volledig afsluiten",
 	Callback = function()
 		if unloadScript then
 			task.defer(unloadScript)
@@ -254,7 +302,7 @@ CloseTab:CreateButton({
 	end,
 })
 
-task.defer(protectRayfieldInterface)
+Rayfield:LoadConfiguration()
 task.delay(1, protectRayfieldInterface)
 
 local FOVCircle = Drawing.new("Circle")
@@ -263,7 +311,7 @@ FOVCircle.Thickness = 1.5
 FOVCircle.Transparency = 0.25
 FOVCircle.NumSides = 64
 FOVCircle.Filled = false
-FOVCircle.Visible = true
+FOVCircle.Visible = Settings.FOVCircle
 FOVCircle.Radius = Settings.AimFOV
 
 local function createLabel(color)
@@ -286,16 +334,18 @@ local function removeDrawing(label)
 end
 
 local function hideLabel(label)
-	if label.Visible then
+	if label and label.Visible then
 		label.Visible = false
 	end
 end
 
 local function showLabel(label, position)
+	if not label then
+		return
+	end
 	if label.Position ~= position then
 		label.Position = position
 	end
-
 	if not label.Visible then
 		label.Visible = true
 	end
@@ -326,6 +376,175 @@ local function isAlive(humanoid)
 
 	local health = humanoid.Health
 	return health ~= health or health > 0
+end
+
+local function isValidTeamSignalValue(value)
+	local valueType = typeof(value)
+
+	if valueType == "string" then
+		return value ~= "" and value ~= "0" and string.lower(value) ~= "none" and string.lower(value) ~= "null"
+	end
+
+	if valueType == "number" then
+		return value ~= 0
+	end
+
+	if valueType == "boolean" then
+		return value == true
+	end
+
+	if valueType == "Instance" then
+		return value ~= nil
+	end
+
+	return false
+end
+
+local function getSignalFromContainer(container, name)
+	if not container then
+		return nil
+	end
+
+	local okAttr, attr = pcall(function()
+		return container:GetAttribute(name)
+	end)
+	if okAttr and isValidTeamSignalValue(attr) then
+		return attr
+	end
+
+	local child = container:FindFirstChild(name)
+	if not child then
+		return nil
+	end
+
+	if child:IsA("StringValue") or child:IsA("IntValue") or child:IsA("NumberValue") or child:IsA("BoolValue") or child:IsA("ObjectValue") then
+		local okValue, value = pcall(function()
+			return child.Value
+		end)
+		if okValue and isValidTeamSignalValue(value) then
+			return value
+		end
+	end
+
+	-- Soms is het object zelf de "squad" (zelfde Instance = zelfde squad).
+	if child:IsA("Folder") or child:IsA("Configuration") or child:IsA("Model") then
+		return child
+	end
+
+	return nil
+end
+
+local function getTeamSignal(player)
+	if not player then
+		return nil
+	end
+
+	for _, name in ipairs(TEAM_SIGNAL_NAMES) do
+		local value = getSignalFromContainer(player, name)
+		if value ~= nil then
+			return name, value
+		end
+
+		local character = player.Character
+		if character then
+			value = getSignalFromContainer(character, name)
+			if value ~= nil then
+				return name, value
+			end
+		end
+	end
+
+	return nil
+end
+
+local function sameTeamSignal(a, b)
+	local nameA, valueA = getTeamSignal(a)
+	if not nameA then
+		return false
+	end
+
+	local nameB, valueB = getTeamSignal(b)
+	if not nameB then
+		return false
+	end
+
+	-- Match op dezelfde signaalnaam of dezelfde waarde bron; belangrijkste is dezelfde waarde.
+	if nameA == nameB or typeof(valueA) == typeof(valueB) then
+		local ok, same = pcall(function()
+			return valueA == valueB
+		end)
+		return ok and same
+	end
+
+	return false
+end
+
+local function isTeammate(player)
+	if not Settings.TeamCheck or not player or player == LocalPlayer then
+		return false
+	end
+
+	local okMyTeam, myTeam = pcall(function() return LocalPlayer.Team end)
+	local okTheirTeam, theirTeam = pcall(function() return player.Team end)
+	if not okMyTeam then myTeam = nil end
+	if not okTheirTeam then theirTeam = nil end
+
+	-- Roblox Teams (betrouwbaarst als beide Team-objecten bestaan).
+	if myTeam ~= nil and theirTeam ~= nil then
+		local okSame, same = pcall(function()
+			return myTeam == theirTeam
+		end)
+		if okSame and same == true then
+			return true
+		end
+		-- Verschillende Team-objecten = geen teammate.
+		return false
+	end
+
+	-- Squad/party/guild custom signalen (voor games zoals Guild Wars).
+	if sameTeamSignal(LocalPlayer, player) then
+		return true
+	end
+
+	-- Als maar één kant een Roblox Team-object heeft en geen squad-match: geen teammate.
+	if (myTeam ~= nil) ~= (theirTeam ~= nil) then
+		return false
+	end
+
+	-- Geen Team-objecten en geen squad-signal: fallback op TeamColor.
+	local okMyColor, myColor = pcall(function() return LocalPlayer.TeamColor end)
+	local okTheirColor, theirColor = pcall(function() return player.TeamColor end)
+	if not okMyColor or not okTheirColor then
+		return false
+	end
+
+	local okSameColor, sameColor = pcall(function() return myColor == theirColor end)
+	if not okSameColor or not sameColor then
+		return false
+	end
+
+	-- FFA-guard: beide Neutral + geen Teams in de service => niet automatisch teammate.
+	local myNeutral = (LocalPlayer.Neutral == true)
+	local theirNeutral = (player.Neutral == true)
+	if myNeutral and theirNeutral then
+		local okTeams, teamList = pcall(function() return Teams:GetTeams() end)
+		if okTeams and type(teamList) == "table" and #teamList > 0 then
+			return true
+		end
+		return false
+	end
+
+	return true
+end
+
+local function getColorForEntry(entry)
+	if entry.Player then
+		if isTeammate(entry.Player) then
+			return Colors.Teammate
+		end
+		return Colors.Enemy
+	end
+	return Colors.Entity
 end
 
 local function rebuildPlayerIndexes()
@@ -431,20 +650,21 @@ local function getDisplayText(player, model)
 		if player.DisplayName and player.DisplayName ~= "" and player.DisplayName ~= player.Name then
 			return player.DisplayName .. " (" .. player.Name .. ")"
 		end
-
 		return player.Name
 	end
-
 	return model.Name
 end
 
 local function removeModelEntry(model)
 	local entry = ModelCache[model]
-	if entry then
-		removeDrawing(entry.Label)
-		ModelCache[model] = nil
+	if not entry then
 		unresolvedModels[model] = nil
+		return
 	end
+
+	removeDrawing(entry.Label)
+	ModelCache[model] = nil
+	unresolvedModels[model] = nil
 end
 
 local function registerModel(model, humanoid)
@@ -457,6 +677,7 @@ local function registerModel(model, humanoid)
 	end
 
 	if not humanoid or model == LocalPlayer.Character then
+		removeModelEntry(model)
 		return
 	end
 
@@ -469,14 +690,17 @@ local function registerModel(model, humanoid)
 	local entry = ModelCache[model]
 	if not entry then
 		entry = {
-			Label = createLabel(player and Colors.Player or Colors.Entity),
+			Label = createLabel(Colors.Entity),
 			Player = nil,
 			Humanoid = nil,
+			Color = nil,
+			Text = nil,
 		}
 		ModelCache[model] = entry
 	end
 
 	entry.Humanoid = humanoid
+	entry.Player = player
 
 	local text = getDisplayText(player, model)
 	if entry.Text ~= text then
@@ -484,13 +708,11 @@ local function registerModel(model, humanoid)
 		entry.Label.Text = text
 	end
 
-	local color = player and Colors.Player or Colors.Entity
+	local color = getColorForEntry(entry)
 	if entry.Color ~= color then
 		entry.Color = color
 		entry.Label.Color = color
 	end
-
-	entry.Player = player
 
 	if player then
 		unresolvedModels[model] = nil
@@ -525,15 +747,31 @@ local function refreshModelCache()
 	retryUnresolved()
 end
 
+local function refreshTeamColors()
+	-- Elke 5s: spelerindex + team/squad-kleur opnieuw controleren (nieuwe team/squad-joins).
+	rebuildPlayerIndexes()
+
+	for _, entry in pairs(ModelCache) do
+		if entry.Player and entry.Label then
+			local color = getColorForEntry(entry)
+			if entry.Color ~= color then
+				entry.Color = color
+				entry.Label.Color = color
+			end
+		end
+	end
+end
+
 local function clearAllLabels()
 	for model in pairs(ModelCache) do
 		removeModelEntry(model)
 	end
 
 	table.clear(ModelCache)
+	table.clear(unresolvedModels)
 end
 
--- Eenmalige initiële scan, verdeeld over meerdere frames.
+-- Eenmalige initiele scan, verdeeld over meerdere frames.
 local initialScanThread = task.spawn(function()
 	local stack = { Workspace }
 	local processed = 0
@@ -589,7 +827,6 @@ trackConnection(Workspace.DescendantRemoving:Connect(function(object)
 	if object:IsA("Humanoid") then
 		local model = object.Parent
 		local entry = model and ModelCache[model] or nil
-
 		if entry and entry.Humanoid == object then
 			removeModelEntry(model)
 		end
@@ -604,14 +841,12 @@ local function isTargetVisible(targetCharacter, targetPosition)
 
 	local origin = camera.CFrame.Position
 	local direction = targetPosition - origin
-
 	if direction.Magnitude <= 0 then
 		return false
 	end
 
 	table.clear(raycastExclusions)
 	raycastExclusions[1] = camera
-
 	if LocalPlayer.Character then
 		raycastExclusions[2] = LocalPlayer.Character
 	end
@@ -646,7 +881,6 @@ local function isTargetVisibleCached(character, headPosition, now)
 	end
 
 	local entry = visibilityCache[character]
-
 	if entry and now - entry.Time < 0.1 then
 		return entry.Visible
 	end
@@ -667,7 +901,6 @@ local function getDistanceFactor(studsDistance)
 	if studsDistance <= nearDistance then
 		return 1
 	end
-
 	if studsDistance >= farDistance then
 		return 0.25
 	end
@@ -695,6 +928,12 @@ local function updateESP(camera, cameraPosition, maxDistanceSquared)
 	for model, entry in pairs(ModelCache) do
 		local label = entry.Label
 		local enabled = entry.Player and Settings.PlayerESP or Settings.EntityESP
+		local color = getColorForEntry(entry)
+
+		if entry.Color ~= color then
+			entry.Color = color
+			label.Color = color
+		end
 
 		if enabled and isAlive(entry.Humanoid) then
 			local anchor, offset = getCharacterAnchor(model)
@@ -738,7 +977,7 @@ local function findAimTarget(camera, crosshair)
 	local aimMaxDistanceSquared = AIM_MAX_DISTANCE * AIM_MAX_DISTANCE
 
 	for model, entry in pairs(ModelCache) do
-		if entry.Player then
+		if entry.Player and not isTeammate(entry.Player) then
 			local head = model:FindFirstChild("Head")
 
 			if head and head:IsA("BasePart") and isAlive(entry.Humanoid) then
@@ -791,7 +1030,6 @@ local function roundMovement(value)
 	if value >= 0 then
 		return math.floor(value + 0.5)
 	end
-
 	return math.ceil(value - 0.5)
 end
 
@@ -913,7 +1151,7 @@ unloadScript = function()
 	table.clear(unresolvedModels)
 	table.clear(nameToPlayer)
 	table.clear(displayNameToPlayer)
-	table.clear(playerConnections)
+	table.clear(watchedPlayers)
 	table.clear(candidatePool)
 	table.clear(candidateOrder)
 	resetAimRemainder()
@@ -922,11 +1160,38 @@ unloadScript = function()
 end
 
 local function watchPlayer(player)
-	if playerConnections[player] then
+	if watchedPlayers[player] then
 		return
 	end
+	watchedPlayers[player] = true
 
-	playerConnections[player] = trackConnection(player:GetPropertyChangedSignal("DisplayName"):Connect(rebuildPlayerIndexes))
+	trackConnection(player:GetPropertyChangedSignal("DisplayName"):Connect(function()
+		rebuildPlayerIndexes()
+	end))
+
+	-- Team/squad wissels live oppikken (en de 5s poll vangt gemiste replicatie op).
+	trackConnection(player:GetPropertyChangedSignal("Team"):Connect(function()
+		refreshTeamColors()
+	end))
+
+	trackConnection(player:GetPropertyChangedSignal("TeamColor"):Connect(function()
+		refreshTeamColors()
+	end))
+
+	trackConnection(player:GetPropertyChangedSignal("Neutral"):Connect(function()
+		refreshTeamColors()
+	end))
+
+	trackConnection(player.CharacterAdded:Connect(function()
+		task.defer(refreshTeamColors)
+	end))
+
+	-- Als de game squad/team als attribute op de player zet, pakken we dat ook live op.
+	pcall(function()
+		trackConnection(player.AttributeChanged:Connect(function()
+			refreshTeamColors()
+		end))
+	end)
 end
 
 rebuildPlayerIndexes()
@@ -939,10 +1204,11 @@ trackConnection(Players.PlayerAdded:Connect(function(player)
 	watchPlayer(player)
 	rebuildPlayerIndexes()
 	task.defer(retryUnresolved)
+	task.defer(refreshTeamColors)
 end))
 
 trackConnection(Players.PlayerRemoving:Connect(function(player)
-	playerConnections[player] = nil
+	watchedPlayers[player] = nil
 	rebuildPlayerIndexes()
 end))
 
@@ -958,6 +1224,7 @@ local function startLoop(callback, interval)
 end
 
 startLoop(refreshModelCache, 1)
+startLoop(refreshTeamColors, 5) -- elke 5 seconden: check of iemand nieuw in hetzelfde team/squad zit
 
 local updateElapsed = 0
 
@@ -984,7 +1251,6 @@ trackConnection(RunService.RenderStepped:Connect(function(dt)
 	local cameraPosition = camera.CFrame.Position
 	local maxDistanceSquared = Settings.ESPMaxDistance * Settings.ESPMaxDistance
 
-	-- ESP en FOV op 60 Hz, met gedeelde camera- en afstandberekeningen.
 	updateESP(camera, cameraPosition, maxDistanceSquared)
 
 	local crosshair = getCrosshairPosition(camera)
