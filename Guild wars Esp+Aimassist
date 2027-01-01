@@ -12,9 +12,11 @@ local Teams = game:GetService("Teams")
 local RunService = game:GetService("RunService")
 local UserInputService = game:GetService("UserInputService")
 local Workspace = game:GetService("Workspace")
+local Lighting = game:GetService("Lighting")
 local CoreGui = game:GetService("CoreGui")
 
 local LocalPlayer = Players.LocalPlayer
+local Terrain = Workspace:FindFirstChildOfClass("Terrain")
 
 assert(type(Drawing) ~= "nil", "Deze executor ondersteunt de Drawing API niet.")
 
@@ -74,6 +76,7 @@ local Settings = {
 	FOVCircle = true,
 	RequireRightMouse = true,
 	WallCheck = true,
+	FPSBoost = false,
 }
 
 local Colors = {
@@ -110,6 +113,13 @@ local nameToPlayer = {}
 local displayNameToPlayer = {}
 local watchedPlayers = {}
 local teammateCache = {} -- [Player] = boolean
+
+local FPSBoostState = {
+	Saved = false,
+	Lighting = {},
+	Terrain = {},
+	Effects = {}, -- [instance] = originalEnabled
+}
 
 local function trackConnection(connection)
 	table.insert(connections, connection)
@@ -157,6 +167,143 @@ local function protectRayfieldInterface()
 		end
 	end
 end
+
+local function captureFPSBoostOriginals()
+	if FPSBoostState.Saved then
+		return
+	end
+	FPSBoostState.Saved = true
+
+	pcall(function()
+		FPSBoostState.Lighting = {
+			GlobalShadows = Lighting.GlobalShadows,
+			FogEnd = Lighting.FogEnd,
+			Brightness = Lighting.Brightness,
+			EnvironmentDiffuseScale = Lighting.EnvironmentDiffuseScale,
+			EnvironmentSpecularScale = Lighting.EnvironmentSpecularScale,
+		}
+	end)
+
+	if Terrain then
+		pcall(function()
+			FPSBoostState.Terrain = {
+				WaterWaveSize = Terrain.WaterWaveSize,
+				WaterWaveSpeed = Terrain.WaterWaveSpeed,
+				WaterReflectance = Terrain.WaterReflectance,
+				WaterTransparency = Terrain.WaterTransparency,
+				Decoration = Terrain.Decoration,
+			}
+		end)
+	end
+end
+
+local function disablePostEffect(inst)
+	if not inst or not inst:IsA("PostEffect") then
+		return
+	end
+
+	local ok, enabled = pcall(function()
+		return inst.Enabled
+	end)
+	if not ok then
+		return
+	end
+
+	if FPSBoostState.Effects[inst] == nil then
+		FPSBoostState.Effects[inst] = enabled
+	end
+
+	pcall(function()
+		inst.Enabled = false
+	end)
+end
+
+local function applyFPSBoost(enabled)
+	Settings.FPSBoost = enabled
+
+	if enabled then
+		captureFPSBoostOriginals()
+
+		pcall(function()
+			Lighting.GlobalShadows = false
+			Lighting.FogEnd = 100000
+			Lighting.Brightness = 1
+			Lighting.EnvironmentDiffuseScale = 0
+			Lighting.EnvironmentSpecularScale = 0
+		end)
+
+		if Terrain then
+			pcall(function()
+				Terrain.WaterWaveSize = 0
+				Terrain.WaterWaveSpeed = 0
+				Terrain.WaterReflectance = 0
+				Terrain.WaterTransparency = 1
+				Terrain.Decoration = false
+			end)
+		end
+
+		for _, inst in ipairs(Lighting:GetDescendants()) do
+			disablePostEffect(inst)
+		end
+	else
+		if not FPSBoostState.Saved then
+			return
+		end
+
+		pcall(function()
+			if FPSBoostState.Lighting.GlobalShadows ~= nil then
+				Lighting.GlobalShadows = FPSBoostState.Lighting.GlobalShadows
+			end
+			if FPSBoostState.Lighting.FogEnd ~= nil then
+				Lighting.FogEnd = FPSBoostState.Lighting.FogEnd
+			end
+			if FPSBoostState.Lighting.Brightness ~= nil then
+				Lighting.Brightness = FPSBoostState.Lighting.Brightness
+			end
+			if FPSBoostState.Lighting.EnvironmentDiffuseScale ~= nil then
+				Lighting.EnvironmentDiffuseScale = FPSBoostState.Lighting.EnvironmentDiffuseScale
+			end
+			if FPSBoostState.Lighting.EnvironmentSpecularScale ~= nil then
+				Lighting.EnvironmentSpecularScale = FPSBoostState.Lighting.EnvironmentSpecularScale
+			end
+		end)
+
+		if Terrain and FPSBoostState.Terrain then
+			pcall(function()
+				if FPSBoostState.Terrain.WaterWaveSize ~= nil then
+					Terrain.WaterWaveSize = FPSBoostState.Terrain.WaterWaveSize
+				end
+				if FPSBoostState.Terrain.WaterWaveSpeed ~= nil then
+					Terrain.WaterWaveSpeed = FPSBoostState.Terrain.WaterWaveSpeed
+				end
+				if FPSBoostState.Terrain.WaterReflectance ~= nil then
+					Terrain.WaterReflectance = FPSBoostState.Terrain.WaterReflectance
+				end
+				if FPSBoostState.Terrain.WaterTransparency ~= nil then
+					Terrain.WaterTransparency = FPSBoostState.Terrain.WaterTransparency
+				end
+				if FPSBoostState.Terrain.Decoration ~= nil then
+					Terrain.Decoration = FPSBoostState.Terrain.Decoration
+				end
+			end)
+		end
+
+		for inst, wasEnabled in pairs(FPSBoostState.Effects) do
+			if inst and inst.Parent then
+				pcall(function()
+					inst.Enabled = wasEnabled
+				end)
+			end
+		end
+	end
+end
+
+trackConnection(Lighting.DescendantAdded:Connect(function(inst)
+	if not running or not Settings.FPSBoost then
+		return
+	end
+	disablePostEffect(inst)
+end))
 
 local function isValidTeamSignalValue(value)
 	local valueType = typeof(value)
@@ -803,6 +950,22 @@ MainTab:CreateSlider({
 		Settings.AimFOV = Value
 		FOVCircle.Radius = Value
 	end,
+})
+
+MainTab:CreateSection("FPS Booster")
+
+MainTab:CreateToggle({
+	Name = "FPS Booster (minder effecten/shadows)",
+	CurrentValue = Settings.FPSBoost,
+	Flag = "FPSBoost",
+	Callback = function(Value)
+		applyFPSBoost(Value)
+	end,
+})
+
+MainTab:CreateParagraph({
+	Title = "FPS Booster",
+	Content = "Schakelt zware Lighting/terrein-effecten uit (shadows, post-effects, water details). Zet uit om originele instellingen te herstellen.",
 })
 
 MainTab:CreateParagraph({
@@ -1582,6 +1745,12 @@ unloadScript = function()
 	end
 
 	running = false
+
+	if Settings.FPSBoost then
+		pcall(function()
+			applyFPSBoost(false)
+		end)
+	end
 
 	for _, connection in ipairs(connections) do
 		pcall(function()
