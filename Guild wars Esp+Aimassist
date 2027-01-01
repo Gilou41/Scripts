@@ -34,11 +34,40 @@ local TEAM_SIGNAL_NAMES = {
 	"Group", "GroupId", "GroupID",
 }
 
+local R15_BONES = {
+	{"Head", "UpperTorso"},
+	{"UpperTorso", "LowerTorso"},
+	{"UpperTorso", "LeftUpperArm"},
+	{"LeftUpperArm", "LeftLowerArm"},
+	{"LeftLowerArm", "LeftHand"},
+	{"UpperTorso", "RightUpperArm"},
+	{"RightUpperArm", "RightLowerArm"},
+	{"RightLowerArm", "RightHand"},
+	{"LowerTorso", "LeftUpperLeg"},
+	{"LeftUpperLeg", "LeftLowerLeg"},
+	{"LeftLowerLeg", "LeftFoot"},
+	{"LowerTorso", "RightUpperLeg"},
+	{"RightUpperLeg", "RightLowerLeg"},
+	{"RightLowerLeg", "RightFoot"},
+}
+
+local R6_BONES = {
+	{"Head", "Torso"},
+	{"Torso", "Left Arm"},
+	{"Torso", "Right Arm"},
+	{"Torso", "Left Leg"},
+	{"Torso", "Right Leg"},
+}
+
 local Settings = {
 	PlayerESP = true,
 	EntityESP = true,
+	PlayerSkeleton = false,
+	EntitySkeleton = false,
+	SkeletonThickness = 1,
 	TeamCheck = true,
 	AimAssist = false,
+	AimAtBots = false,
 	AimStrength = 0.07,
 	AimFOV = 140,
 	ESPMaxDistance = 500,
@@ -317,13 +346,152 @@ local function getColorForEntry(entry)
 	return Colors.Entity
 end
 
+local function createLabel(color)
+	local label = Drawing.new("Text")
+	label.Size = 14
+	label.Color = color
+	label.Center = true
+	label.Outline = true
+	label.OutlineColor = Color3.fromRGB(0, 0, 0)
+	label.Visible = false
+	return label
+end
+
+local function removeDrawing(obj)
+	if obj then
+		pcall(function()
+			obj:Remove()
+		end)
+	end
+end
+
+local function hideLabel(label)
+	if label and label.Visible then
+		label.Visible = false
+	end
+end
+
+local function showLabel(label, position)
+	if not label then
+		return
+	end
+	if label.Position ~= position then
+		label.Position = position
+	end
+	if not label.Visible then
+		label.Visible = true
+	end
+end
+
+local function isAlive(humanoid)
+	if not humanoid then
+		return false
+	end
+
+	local health = humanoid.Health
+	return health ~= health or health > 0
+end
+
+local function hideSkeleton(entry)
+	local lines = entry.SkeletonLines
+	if not lines then
+		return
+	end
+	for i = 1, #lines do
+		local line = lines[i]
+		if line and line.Visible then
+			line.Visible = false
+		end
+	end
+end
+
+local function removeSkeleton(entry)
+	local lines = entry.SkeletonLines
+	if lines then
+		for i = 1, #lines do
+			removeDrawing(lines[i])
+		end
+	end
+	entry.SkeletonLines = nil
+	entry.SkeletonBones = nil
+	entry.SkeletonModel = nil
+end
+
+local function ensureSkeletonLines(entry, count)
+	local lines = entry.SkeletonLines
+	if not lines then
+		lines = {}
+		entry.SkeletonLines = lines
+	end
+	for i = #lines + 1, count do
+		local line = Drawing.new("Line")
+		line.Thickness = Settings.SkeletonThickness
+		line.Transparency = 1
+		line.Visible = false
+		line.Color = Colors.Enemy
+		lines[i] = line
+	end
+	return lines
+end
+
+local function applySkeletonThickness()
+	local t = Settings.SkeletonThickness
+	for _, entry in pairs(ModelCache) do
+		local lines = entry.SkeletonLines
+		if lines then
+			for i = 1, #lines do
+				local line = lines[i]
+				if line then
+					line.Thickness = t
+				end
+			end
+		end
+	end
+end
+
+local function getBoneParts(model, boneNames)
+	local a = model:FindFirstChild(boneNames[1])
+	local b = model:FindFirstChild(boneNames[2])
+	if a and b and a:IsA("BasePart") and b:IsA("BasePart") then
+		return a, b
+	end
+	return nil, nil
+end
+
+local function buildSkeletonBones(entry, model)
+	local bones = {}
+	local found = 0
+
+	for _, pair in ipairs(R15_BONES) do
+		local a, b = getBoneParts(model, pair)
+		if a and b then
+			found = found + 1
+			bones[found] = { a = a, b = b }
+		end
+	end
+
+	if found == 0 then
+		for _, pair in ipairs(R6_BONES) do
+			local a, b = getBoneParts(model, pair)
+			if a and b then
+				found = found + 1
+				bones[found] = { a = a, b = b }
+			end
+		end
+	end
+
+	entry.SkeletonBones = bones
+	entry.SkeletonModel = model
+end
+
 local function refreshEntryColors()
 	for _, entry in pairs(ModelCache) do
-		if entry.Label then
+		local label = entry.Label
+		if label then
 			local color = getColorForEntry(entry)
 			if entry.Color ~= color then
 				entry.Color = color
-				entry.Label.Color = color
+				label.Color = color
 			end
 		end
 	end
@@ -369,16 +537,32 @@ end
 
 local function hideAllPlayerLabels()
 	for _, entry in pairs(ModelCache) do
-		if entry.Player and entry.Label and entry.Label.Visible then
-			entry.Label.Visible = false
+		if entry.Player then
+			hideLabel(entry.Label)
 		end
 	end
 end
 
 local function hideAllEntityLabels()
 	for _, entry in pairs(ModelCache) do
-		if (not entry.Player) and entry.Label and entry.Label.Visible then
-			entry.Label.Visible = false
+		if not entry.Player then
+			hideLabel(entry.Label)
+		end
+	end
+end
+
+local function hideAllPlayerSkeletons()
+	for _, entry in pairs(ModelCache) do
+		if entry.Player then
+			hideSkeleton(entry)
+		end
+	end
+end
+
+local function hideAllEntitySkeletons()
+	for _, entry in pairs(ModelCache) do
+		if not entry.Player then
+			hideSkeleton(entry)
 		end
 	end
 end
@@ -505,6 +689,45 @@ MainTab:CreateSlider({
 	end,
 })
 
+MainTab:CreateSection("Skeleton ESP")
+
+MainTab:CreateToggle({
+	Name = "Skeleton ESP op spelers",
+	CurrentValue = Settings.PlayerSkeleton,
+	Flag = "PlayerSkeletonESP",
+	Callback = function(Value)
+		Settings.PlayerSkeleton = Value
+		if not Value then
+			hideAllPlayerSkeletons()
+		end
+	end,
+})
+
+MainTab:CreateToggle({
+	Name = "Skeleton ESP op bots/entities",
+	CurrentValue = Settings.EntitySkeleton,
+	Flag = "EntitySkeletonESP",
+	Callback = function(Value)
+		Settings.EntitySkeleton = Value
+		if not Value then
+			hideAllEntitySkeletons()
+		end
+	end,
+})
+
+MainTab:CreateSlider({
+	Name = "Skeleton dikte",
+	Range = {1, 4},
+	Increment = 0.5,
+	Suffix = "",
+	CurrentValue = Settings.SkeletonThickness,
+	Flag = "SkeletonThickness",
+	Callback = function(Value)
+		Settings.SkeletonThickness = Value
+		applySkeletonThickness()
+	end,
+})
+
 MainTab:CreateSection("Aim assist")
 
 MainTab:CreateToggle({
@@ -516,6 +739,15 @@ MainTab:CreateToggle({
 		if not Value then
 			resetAimRemainder()
 		end
+	end,
+})
+
+MainTab:CreateToggle({
+	Name = "Aim assist op bots/entities",
+	CurrentValue = Settings.AimAtBots,
+	Flag = "AimAssistBots",
+	Callback = function(Value)
+		Settings.AimAtBots = Value
 	end,
 })
 
@@ -575,7 +807,7 @@ MainTab:CreateSlider({
 
 MainTab:CreateParagraph({
 	Title = "Werking",
-	Content = "ESP draait op 60 Hz met caches en afstandsfilters. Team/squad-check is gecached en wordt live + elke 5 seconden ververst. ESP gebruikt gecachte anchors voor minder per-frame werk.",
+	Content = "ESP draait op 60 Hz met caches en afstandsfilters. Team/squad-check is gecached en wordt live + elke 5 seconden ververst. Skeleton ESP gebruikt gecachte bot-referenties en dezelfde kleurinstellingen.",
 })
 
 local CloseTab = Window:CreateTab("Afsluiten", 4483362458)
@@ -607,52 +839,6 @@ FOVCircle.NumSides = 64
 FOVCircle.Filled = false
 FOVCircle.Visible = Settings.FOVCircle
 FOVCircle.Radius = Settings.AimFOV
-
-local function createLabel(color)
-	local label = Drawing.new("Text")
-	label.Size = 14
-	label.Color = color
-	label.Center = true
-	label.Outline = true
-	label.OutlineColor = Color3.fromRGB(0, 0, 0)
-	label.Visible = false
-	return label
-end
-
-local function removeDrawing(label)
-	if label then
-		pcall(function()
-			label:Remove()
-		end)
-	end
-end
-
-local function hideLabel(label)
-	if label and label.Visible then
-		label.Visible = false
-	end
-end
-
-local function showLabel(label, position)
-	if not label then
-		return
-	end
-	if label.Position ~= position then
-		label.Position = position
-	end
-	if not label.Visible then
-		label.Visible = true
-	end
-end
-
-local function isAlive(humanoid)
-	if not humanoid then
-		return false
-	end
-
-	local health = humanoid.Health
-	return health ~= health or health > 0
-end
 
 local function containsNameToken(text, key)
 	local start = 1
@@ -751,6 +937,7 @@ local function removeModelEntry(model)
 	end
 
 	removeDrawing(entry.Label)
+	removeSkeleton(entry)
 	ModelCache[model] = nil
 	unresolvedModels[model] = nil
 end
@@ -786,6 +973,9 @@ local function registerModel(model, humanoid)
 			Anchor = nil,
 			AnchorOffset = 0,
 			HeadPart = nil,
+			SkeletonLines = nil,
+			SkeletonBones = nil,
+			SkeletonModel = nil,
 		}
 		ModelCache[model] = entry
 	end
@@ -793,6 +983,9 @@ local function registerModel(model, humanoid)
 	entry.Humanoid = humanoid
 	entry.Player = player
 	resolveEntryAnchor(entry, model)
+
+	entry.SkeletonBones = nil
+	entry.SkeletonModel = nil
 
 	local text = getDisplayText(player, model)
 	if entry.Text ~= text then
@@ -836,19 +1029,17 @@ local function refreshModelCache()
 			else
 				entry.Humanoid = humanoid
 
-				-- Alleen anchor verversen als hij weg is (goedkoop pad).
 				local anchor = entry.Anchor
 				if not anchor or anchor.Parent == nil then
 					resolveEntryAnchor(entry, model)
 				else
-					-- Head-part kan later verschijnen; lichte check.
-					if not entry.HeadPart or entry.HeadPart.Parent == nil then
-						local headPart = model:FindFirstChild("Head")
-						entry.HeadPart = (headPart and headPart:IsA("BasePart")) and headPart or nil
+					local headPart = entry.HeadPart
+					if not headPart or headPart.Parent == nil then
+						local h = model:FindFirstChild("Head")
+						entry.HeadPart = (h and h:IsA("BasePart")) and h or nil
 					end
 				end
 
-				-- Speler-resolutie bijwerken voor unresolved/late-gekoppelde modellen.
 				if not entry.Player then
 					local player = resolvePlayerFromModel(model)
 					if player == LocalPlayer then
@@ -1048,44 +1239,154 @@ local function updateFOVCircle(crosshair)
 	end
 
 	FOVCircle.Position = crosshair
-	-- Radius wordt bij slider/toggle gezet; dit is alleen een veilige sync.
 	if FOVCircle.Radius ~= Settings.AimFOV then
 		FOVCircle.Radius = Settings.AimFOV
+	end
+end
+
+local function updateSkeleton(entry, model, camera, color)
+	if entry.SkeletonModel ~= model or not entry.SkeletonBones then
+		buildSkeletonBones(entry, model)
+	end
+
+	local bones = entry.SkeletonBones
+	if not bones or #bones == 0 then
+		hideSkeleton(entry)
+		return
+	end
+
+	local lines = ensureSkeletonLines(entry, #bones)
+	local thickness = Settings.SkeletonThickness
+
+	for i = 1, #bones do
+		local bone = bones[i]
+		local a = bone.a
+		local b = bone.b
+		local line = lines[i]
+
+		if not (a and b and a.Parent ~= nil and b.Parent ~= nil) then
+			if line and line.Visible then
+				line.Visible = false
+			end
+			entry.SkeletonBones = nil
+			entry.SkeletonModel = nil
+			for j = i + 1, #bones do
+				local extra = lines[j]
+				if extra and extra.Visible then
+					extra.Visible = false
+				end
+			end
+			return
+		end
+
+		local pa, onA = camera:WorldToViewportPoint(a.Position)
+		local pb, onB = camera:WorldToViewportPoint(b.Position)
+
+		if onA and onB and pa.Z > 0 and pb.Z > 0 then
+			line.From = Vector2.new(pa.X, pa.Y)
+			line.To = Vector2.new(pb.X, pb.Y)
+			if line.Color ~= color then
+				line.Color = color
+			end
+			if line.Thickness ~= thickness then
+				line.Thickness = thickness
+			end
+			if not line.Visible then
+				line.Visible = true
+			end
+		else
+			if line.Visible then
+				line.Visible = false
+			end
+		end
+	end
+
+	for i = #bones + 1, #lines do
+		local extra = lines[i]
+		if extra and extra.Visible then
+			extra.Visible = false
+		end
 	end
 end
 
 local function updateESP(camera, cameraPosition, maxDistanceSquared)
 	local playerESP = Settings.PlayerESP
 	local entityESP = Settings.EntityESP
+	local playerSkeleton = Settings.PlayerSkeleton
+	local entitySkeleton = Settings.EntitySkeleton
+
+	-- Snelle exit als alles uit staat.
+	if not (playerESP or entityESP or playerSkeleton or entitySkeleton) then
+		return
+	end
 
 	for model, entry in pairs(ModelCache) do
 		local label = entry.Label
 		local isPlayerEntry = entry.Player ~= nil
-		local enabled = isPlayerEntry and playerESP or ((not isPlayerEntry) and entityESP)
+		local nameEnabled = isPlayerEntry and playerESP or ((not isPlayerEntry) and entityESP)
+		local skelEnabled = isPlayerEntry and playerSkeleton or ((not isPlayerEntry) and entitySkeleton)
 
-		-- Kleur alleen aanpassen als hij echt verandert (cache in refresh/toggles).
-		local color = entry.Color
-		if color == nil then
-			color = getColorForEntry(entry)
-			entry.Color = color
-			label.Color = color
-		end
-
-		if enabled and isAlive(entry.Humanoid) then
-			local anchor = entry.Anchor
-			if anchor and anchor.Parent ~= nil then
-				local anchorPos = anchor.Position
-				if squaredDistance(anchorPos, cameraPosition) <= maxDistanceSquared then
-					local point, onScreen = camera:WorldToViewportPoint(anchorPos + Vector3.new(0, entry.AnchorOffset or 0, 0))
-					if onScreen and point.Z > 0 then
-						showLabel(label, Vector2.new(point.X, point.Y))
-						continue
-					end
-				end
+		if (not nameEnabled) and (not skelEnabled) then
+			hideLabel(label)
+			if entry.SkeletonLines then
+				hideSkeleton(entry)
 			end
+			continue
 		end
 
-		hideLabel(label)
+		if not isAlive(entry.Humanoid) then
+			hideLabel(label)
+			if entry.SkeletonLines then
+				hideSkeleton(entry)
+			end
+			continue
+		end
+
+		local anchor = entry.Anchor
+		if not anchor or anchor.Parent == nil then
+			hideLabel(label)
+			if entry.SkeletonLines then
+				hideSkeleton(entry)
+			end
+			continue
+		end
+
+		local anchorPos = anchor.Position
+		local inRange = squaredDistance(anchorPos, cameraPosition) <= maxDistanceSquared
+
+		-- Naam-ESP
+		if nameEnabled and inRange then
+			local color = entry.Color
+			if color == nil then
+				color = getColorForEntry(entry)
+				entry.Color = color
+				label.Color = color
+			elseif label.Color ~= color then
+				label.Color = color
+			end
+
+			local point, onScreen = camera:WorldToViewportPoint(anchorPos + Vector3.new(0, entry.AnchorOffset or 0, 0))
+			if onScreen and point.Z > 0 then
+				showLabel(label, Vector2.new(point.X, point.Y))
+			else
+				hideLabel(label)
+			end
+		else
+			hideLabel(label)
+		end
+
+		-- Skeleton-ESP
+		if skelEnabled and inRange then
+			local color = entry.Color
+			if color == nil then
+				color = getColorForEntry(entry)
+				entry.Color = color
+				label.Color = color
+			end
+			updateSkeleton(entry, model, camera, color)
+		elseif entry.SkeletonLines then
+			hideSkeleton(entry)
+		end
 	end
 end
 
@@ -1112,11 +1413,21 @@ local function findAimTarget(camera, crosshair)
 
 	local cameraPosition = camera.CFrame.Position
 	local maxFov = Settings.AimFOV
+	local aimAtBots = Settings.AimAtBots
 
 	for model, entry in pairs(ModelCache) do
-		if entry.Player and not isTeammate(entry.Player) then
+		local isPlayerEntry = entry.Player ~= nil
+		local canAim = false
+
+		if isPlayerEntry then
+			canAim = not isTeammate(entry.Player)
+		else
+			canAim = aimAtBots
+		end
+
+		if canAim then
 			local head = entry.HeadPart
-			if (not head or head.Parent == nil) then
+			if (not head) or head.Parent == nil then
 				local h = model:FindFirstChild("Head")
 				head = (h and h:IsA("BasePart")) and h or nil
 				entry.HeadPart = head
@@ -1391,17 +1702,33 @@ trackConnection(RunService.RenderStepped:Connect(function(dt)
 	end
 
 	local elapsed = updateElapsed
-	updateElapsed = updateElapsed % UPDATE_INTERVAL
+	updateElapsed = 0 -- vaste 60Hz tick (minder jitter/extra werk)
 
 	local camera = Workspace.CurrentCamera
 	if not camera then
 		return
 	end
 
+	local anyEsp = Settings.PlayerESP or Settings.EntityESP or Settings.PlayerSkeleton or Settings.EntitySkeleton
+	local aimOn = Settings.AimAssist
+	local fovOn = Settings.FOVCircle
+
+	if not anyEsp and not aimOn and not fovOn then
+		return
+	end
+
 	local cameraPosition = camera.CFrame.Position
 	local crosshair = getCrosshairPosition(camera)
 
-	updateESP(camera, cameraPosition, maxEspDistanceSq)
-	updateFOVCircle(crosshair)
-	updateAimAssist(camera, crosshair, elapsed)
+	if anyEsp then
+		updateESP(camera, cameraPosition, maxEspDistanceSq)
+	end
+
+	if fovOn or aimOn then
+		updateFOVCircle(crosshair)
+	end
+
+	if aimOn then
+		updateAimAssist(camera, crosshair, elapsed)
+	end
 end))
